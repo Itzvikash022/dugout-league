@@ -66,13 +66,13 @@ function generateCode(): string {
 export function createApiRouter(emitToLeague: (leagueId: string, event: string, payload: unknown) => void): Router {
   const router = Router();
 
-  // Health
+  // Health (cheap, unauthenticated)
   router.get("/healthz", async (_req, res) => {
     try {
-      await cols().meta.findOne({ _id: "global" });
-      res.json({ ok: true, status: "healthy", serverNow: new Date().toISOString() });
+      await cols().meta.findOne({ _id: "global" }, { projection: { _id: 1 } });
+      res.status(200).json({ ok: true, uptime: process.uptime(), time: new Date().toISOString() });
     } catch {
-      res.status(503).json({ ok: false, status: "degraded" });
+      res.status(503).json({ ok: false, uptime: process.uptime(), time: new Date().toISOString() });
     }
   });
 

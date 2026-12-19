@@ -13,6 +13,7 @@ import { attachUser, checkRateLimit, extractTokenFromCookieHeader, getUserFromTo
 import { auctionService } from "./src/server/auctionService";
 import { createApiRouter } from "./src/server/apiRouter";
 import { placeBidSchema } from "./src/lib/validation";
+import { startKeepAliveScheduler } from "./src/server/keepAlive";
 
 const dev = process.env.NODE_ENV !== "production";
 const port = Number(process.env.PORT ?? 3000);
@@ -139,6 +140,16 @@ async function bootstrap() {
   app.use(express.json({ limit: "4mb" }));
   app.use(attachUser);
 
+  // Root /healthz endpoint (unauthenticated, cheap ping for Render health checks & wake-up)
+  app.get("/healthz", async (_req, res) => {
+    try {
+      await db.command({ ping: 1 });
+      res.status(200).json({ ok: true, uptime: process.uptime(), time: new Date().toISOString() });
+    } catch {
+      res.status(503).json({ ok: false, uptime: process.uptime(), time: new Date().toISOString() });
+    }
+  });
+
   // Let Next.js App Router handle /api/share/* routes (next/og ImageResponse)
   app.use("/api/share", (req, res) => {
     return handle(req, res);
@@ -164,8 +175,12 @@ async function bootstrap() {
       .catch(() => {});
   }, 2000);
 
+  // Opt-in keep-alive (pings public KEEPALIVE_URL/healthz every 10 min ONLY while an auction/lobby is active)
+  const keepAliveTimer = startKeepAliveScheduler();
+
   process.on("SIGTERM", () => {
     clearInterval(hb);
+    if (keepAliveTimer) clearInterval(keepAliveTimer);
     auctionService.stopSweeper();
     server.close(() => process.exit(0));
   });

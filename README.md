@@ -55,7 +55,14 @@ All cards include `"Updated after the match"` and the last Cricsheet sync timest
 Deploy as a **long-running Node.js service** (Render, Railway, Fly.io, or small VPS) so Socket.IO and the auction timer stay alive:
 - Build command: `npm ci && npm run build`
 - Start command: `npm start`
-- Health check: `GET /api/healthz`
+- Health check: `GET /healthz` (also aliased at `GET /api/healthz`)
+
+### Wake-up & Free-Tier Hosting (Render)
+
+1. Set the repository variable `APP_URL` in GitHub (`Settings -> Secrets and variables -> Actions -> Variables`) to your public Render URL (e.g. `https://dugout-league.onrender.com`).
+2. Before an auction starts, run the **wake-app** workflow manually from the GitHub Actions tab (`.github/workflows/wake-app.yml`). It pings `${APP_URL}/healthz` with a 90s timeout + retries to warm up a sleeping free instance.
+3. Optional: set `KEEPALIVE_URL` on Render to your public URL (never `localhost`). While at least one league is in `LOBBY`, `ROUND1`, `UNSOLD_REVIEW`, or `ROUND2`, the server pings `${KEEPALIVE_URL}/healthz` every 10 minutes. When no auction is active, it stays silent so you do not burn free instance hours.
+4. **Caveats:** Render free workspaces include about **750 free instance hours per month** (shared across services). Render may also restart free instances at any time; our deadline-based timers (`endsAt` in MongoDB) and boot recovery (`recoverOnBoot`) handle mid-auction restarts safely.
 
 ## Runbook
 

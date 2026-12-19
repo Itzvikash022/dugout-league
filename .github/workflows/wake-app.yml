@@ -1,0 +1,29 @@
+name: wake-app
+on:
+  workflow_dispatch:
+  # Optional schedule before auction windows (UTC):
+  # schedule:
+  #   - cron: '*/10 13-17 * * *'
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Render instance via /healthz
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "APP_URL repository variable is not set."
+            exit 1
+          fi
+          TARGET="${APP_URL%/}/healthz"
+          echo "Waking $TARGET..."
+          curl --fail --show-error --silent \
+            --max-time 90 \
+            --retry 2 \
+            --retry-delay 5 \
+            --retry-all-errors \
+            "$TARGET"
+          echo ""
+          echo "Instance is awake."
