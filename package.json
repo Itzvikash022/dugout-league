@@ -25,6 +25,9 @@
     "league:import": "tsx src/scripts/leagueImport.ts"
   },
   "dependencies": {
+    "@fontsource/barlow-condensed": "^5.3.1",
+    "@fontsource/commissioner": "^5.3.1",
+    "@fontsource/source-code-pro": "^5.3.2",
     "adm-zip": "^0.5.16",
     "compression": "^1.8.2",
     "cookie": "^1.0.2",

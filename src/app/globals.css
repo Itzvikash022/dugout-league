@@ -4,6 +4,9 @@
 
 :root {
   color-scheme: dark;
+  --font-barlow-condensed: "Barlow Condensed";
+  --font-commissioner: "Commissioner";
+  --font-source-code-pro: "Source Code Pro";
 }
 
 html {

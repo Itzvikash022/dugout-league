@@ -1,25 +1,15 @@
 import type { Metadata, Viewport } from "next";
-import { Barlow_Condensed, Commissioner, Source_Code_Pro } from "next/font/google";
+import "@fontsource/barlow-condensed/600.css";
+import "@fontsource/barlow-condensed/700.css";
+import "@fontsource/commissioner/400.css";
+import "@fontsource/commissioner/500.css";
+import "@fontsource/commissioner/600.css";
+import "@fontsource/commissioner/700.css";
+import "@fontsource/source-code-pro/500.css";
+import "@fontsource/source-code-pro/600.css";
+import "@fontsource/source-code-pro/700.css";
 import { WebVitalsReporter } from "@/components/WebVitalsReporter";
 import "./globals.css";
-
-const barlowCondensed = Barlow_Condensed({
-  subsets: ["latin"],
-  weight: ["600", "700"],
-  variable: "--font-barlow-condensed",
-});
-
-const commissioner = Commissioner({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
-  variable: "--font-commissioner",
-});
-
-const sourceCodePro = Source_Code_Pro({
-  subsets: ["latin"],
-  weight: ["500", "600", "700"],
-  variable: "--font-source-code-pro",
-});
 
 export const metadata: Metadata = {
   title: "Dugout League",
@@ -35,10 +25,7 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html
-      lang="en"
-      className={`dark ${barlowCondensed.variable} ${commissioner.variable} ${sourceCodePro.variable}`}
-    >
+    <html lang="en" className="dark">
       <body className="min-h-screen bg-bg text-text-main antialiased">
         <WebVitalsReporter />
         {children}
