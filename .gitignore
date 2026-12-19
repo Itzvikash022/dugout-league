@@ -6,5 +6,5 @@ dist
 coverage
 test-results
 playwright-report
-ref/ui
+ref/
 *.log
