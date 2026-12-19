@@ -53,7 +53,7 @@ All cards include `"Updated after the match"` and the last Cricsheet sync timest
 ## Deploying (Free Tier)
 
 Deploy as a **long-running Node.js service** (Render, Railway, Fly.io, or small VPS) so Socket.IO and the auction timer stay alive:
-- Build command: `npm ci && npm run build`
+- Build command: `npm ci --include=dev && npm run build`
 - Start command: `npm start`
 - Health check: `GET /healthz` (also aliased at `GET /api/healthz`)
 
