@@ -62,6 +62,7 @@ import {
   withdrawRuleProposal,
 } from "./ruleProposalService";
 import { autoMapUnmappedPlayers, runIngestion } from "../ingest";
+import { prefillLeaguePlayersFromCricsheet } from "../lib/prefillPlayers";
 
 const TEAM_COLORS = ["#FF4D4D", "#38BDF8", "#FBBF24", "#22C55E", "#A78BFA", "#FB7185", "#2DD4BF", "#F97316"];
 
@@ -479,6 +480,12 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
       note: "Initial default rules",
       at: now,
     });
+    // Auto-prefill up to 25 real IPL players per franchise from ingested Cricsheet data
+    try {
+      await prefillLeaguePlayersFromCricsheet({ leagueId, perTeam: 25 });
+    } catch {
+      // Non-fatal: admin can still click Prefill on the Player Pool page
+    }
     await logAudit({ leagueId, actorId: req.user!._id, action: "league.created", details: { name: league.name } });
 
     res.status(201).json({ ok: true, league, membership });
@@ -752,6 +759,28 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
       res.json({ ok: true, dryRun, count: valid.length, errors, preview: valid.slice(0, 15) });
     } catch (err: unknown) {
       res.status(400).json({ ok: false, message: `CSV parse error: ${(err as Error).message}` });
+    }
+  });
+
+  router.post("/leagues/:id/players/prefill-ipl", requireAdmin(), async (req: AuthedRequest, res) => {
+    try {
+      const perTeamRaw = Number(req.body?.perTeam ?? 25);
+      const perTeam = Number.isFinite(perTeamRaw) && perTeamRaw > 0 && perTeamRaw <= 30 ? Math.floor(perTeamRaw) : 25;
+      const season = typeof req.body?.season === "string" && req.body.season.trim() ? req.body.season.trim() : undefined;
+      const result = await prefillLeaguePlayersFromCricsheet({
+        leagueId: req.params.id,
+        perTeam,
+        season,
+      });
+      await logAudit({
+        leagueId: req.params.id,
+        actorId: req.user!._id,
+        action: "player.prefill_ipl",
+        details: result,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, message: (err as Error).message });
     }
   });
 

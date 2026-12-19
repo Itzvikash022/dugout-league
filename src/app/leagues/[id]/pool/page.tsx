@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, use } from "react";
-import { Upload, Search, CheckCircle2, AlertCircle, Trash2 } from "lucide-react";
+import { Upload, Search, CheckCircle2, AlertCircle, Trash2, Sparkles, Loader2 } from "lucide-react";
 import { LeagueNav } from "@/components/LeagueNav";
 import { apiFetch, franchiseBadgeColor, formatCr } from "@/lib/api";
 import type { PlayerDoc } from "@/lib/types";
@@ -14,6 +14,7 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
   const [role, setRole] = useState("ALL");
   const [csvText, setCsvText] = useState("name,franchise,role,basePrice\n");
   const [importMsg, setImportMsg] = useState<string | null>(null);
+  const [prefilling, setPrefilling] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [candidates, setCandidates] = useState<Array<{ _id: string; name: string; team: string }>>([]);
   const [mapInput, setMapInput] = useState<Record<string, string>>({});
@@ -59,6 +60,31 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
     }
   }
 
+  async function handlePrefillIpl() {
+    setPrefilling(true);
+    setImportMsg(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; added?: number; skipped?: number; seasonUsed?: string | null; message?: string }>(
+        `/api/leagues/${id}/players/prefill-ipl`,
+        {
+          method: "POST",
+          body: JSON.stringify({ perTeam: 25 }),
+        }
+      );
+      if (res.ok) {
+        setImportMsg(
+          `Prefilled ${res.added ?? 0} real IPL player(s) from Cricsheet${res.seasonUsed ? ` (${res.seasonUsed})` : ""}` +
+            (res.skipped ? ` · ${res.skipped} already existed.` : ".")
+        );
+        load();
+      } else {
+        setImportMsg(res.message ?? "Prefill failed.");
+      }
+    } finally {
+      setPrefilling(false);
+    }
+  }
+
   async function removePlayer(playerId: string) {
     await apiFetch(`/api/leagues/${id}/players/${playerId}`, { method: "DELETE" });
     load();
@@ -87,6 +113,23 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
               {players.length} active players · {unmappedCount} need Cricsheet ID mapping
             </p>
           </div>
+          {isAdmin && (
+            <button
+              onClick={handlePrefillIpl}
+              disabled={prefilling}
+              className="btn-sky text-sm"
+            >
+              {prefilling ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" /> Loading IPL squads...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-4 w-4" /> Prefill 25/Team (Cricsheet API)
+                </>
+              )}
+            </button>
+          )}
         </div>
 
         {/* CSV Import (Admin) */}
