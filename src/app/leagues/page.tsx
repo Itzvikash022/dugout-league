@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Plus, KeyRound, LogOut, Trophy, ArrowRight, Loader2 } from "lucide-react";
+import { Plus, KeyRound, LogOut, Trophy, ArrowRight, Loader2, Shield } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 
 interface LeagueRow {
@@ -17,7 +17,13 @@ interface LeagueRow {
 
 export default function LeaguesPage() {
   const router = useRouter();
-  const [user, setUser] = useState<{ _id: string; name: string; email: string } | null>(null);
+  const [user, setUser] = useState<{
+    _id: string;
+    name: string;
+    email: string;
+    username?: string | null;
+    isSuperAdmin?: boolean;
+  } | null>(null);
   const [leagues, setLeagues] = useState<LeagueRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [leagueName, setLeagueName] = useState("");
@@ -96,6 +102,14 @@ export default function LeaguesPage() {
           </Link>
           <div className="flex items-center gap-3">
             <span className="text-sm text-text-muted hidden sm:inline">{user?.name}</span>
+            {user?.isSuperAdmin && (
+              <Link
+                href="/admin"
+                className="btn-secondary text-sm px-4 py-2 border-primary/40 text-primary hover:bg-primary/15"
+              >
+                <Shield className="h-4 w-4" /> Admin
+              </Link>
+            )}
             <button onClick={handleLogout} className="btn-secondary text-sm px-4 py-2">
               <LogOut className="h-4 w-4" /> Sign out
             </button>

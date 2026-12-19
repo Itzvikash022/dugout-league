@@ -41,11 +41,14 @@ import {
   createSession,
   createUserWithPin,
   deleteSession,
+  hashPin,
+  isSuperAdmin,
   issueMagicLink,
   normalizeUsername,
   requireAdmin,
   requireMember,
   requireSession,
+  requireSuperAdmin,
   SESSION_COOKIE_NAME,
   setSessionCookie,
 } from "./auth";
@@ -82,6 +85,101 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
     }
   });
 
+  // --- SUPER ADMIN ---
+  router.get("/super-admin/overview", requireSuperAdmin, async (_req, res) => {
+    const c = cols();
+    const [users, leagues, memberships] = await Promise.all([
+      c.users
+        .find({}, { projection: { pinHash: 0 } })
+        .sort({ createdAt: -1 })
+        .toArray(),
+      c.leagues.find({}).sort({ createdAt: -1 }).toArray(),
+      c.memberships.find({}, { projection: { leagueId: 1, userId: 1, role: 1 } }).toArray(),
+    ]);
+
+    const userLeagueCount = new Map<string, number>();
+    const leagueMemberCount = new Map<string, number>();
+    const userById = new Map(users.map((u) => [u._id, u]));
+
+    for (const m of memberships) {
+      userLeagueCount.set(m.userId, (userLeagueCount.get(m.userId) ?? 0) + 1);
+      leagueMemberCount.set(m.leagueId, (leagueMemberCount.get(m.leagueId) ?? 0) + 1);
+    }
+
+    res.json({
+      ok: true,
+      users: users.map((u) => ({
+        _id: u._id,
+        name: u.name,
+        username: u.username ?? null,
+        email: u.email,
+        hasPin: undefined,
+        avatarEmoji: u.avatarEmoji,
+        avatarColor: u.avatarColor,
+        leagueCount: userLeagueCount.get(u._id) ?? 0,
+        createdAt: u.createdAt,
+      })),
+      leagues: leagues.map((l) => {
+        const owner = userById.get(l.ownerId);
+        return {
+          _id: l._id,
+          name: l.name,
+          code: l.code,
+          status: l.status,
+          ownerName: owner?.name ?? "Unknown",
+          ownerUsername: owner?.username ?? null,
+          memberCount: leagueMemberCount.get(l._id) ?? 0,
+          createdAt: l.createdAt,
+        };
+      }),
+    });
+  });
+
+  router.post("/super-admin/users/:userId/reset-pin", requireSuperAdmin, async (req, res) => {
+    const newPin = typeof req.body?.newPin === "string" ? req.body.newPin.trim() : "";
+    if (!/^\d{4,6}$/.test(newPin)) {
+      res.status(400).json({ ok: false, message: "PIN must be 4 to 6 digits." });
+      return;
+    }
+    const userId = req.params.userId;
+    const c = cols();
+    const updated = await c.users.updateOne(
+      { _id: userId },
+      { $set: { pinHash: hashPin(newPin), updatedAt: new Date() } }
+    );
+    if (updated.matchedCount === 0) {
+      res.status(404).json({ ok: false, message: "User not found." });
+      return;
+    }
+    await c.sessions.deleteMany({ userId });
+    res.json({ ok: true, message: "PIN reset and active sessions cleared." });
+  });
+
+  router.delete("/super-admin/leagues/:leagueId", requireSuperAdmin, async (req, res) => {
+    const leagueId = req.params.leagueId;
+    const c = cols();
+    const league = await c.leagues.findOne({ _id: leagueId });
+    if (!league) {
+      res.status(404).json({ ok: false, message: "League not found." });
+      return;
+    }
+    await Promise.all([
+      c.leagues.deleteOne({ _id: leagueId }),
+      c.memberships.deleteMany({ leagueId }),
+      c.players.deleteMany({ leagueId }),
+      c.lots.deleteMany({ leagueId }),
+      c.bids.deleteMany({ leagueId }),
+      c.votes.deleteMany({ leagueId }),
+      c.nominations.deleteMany({ leagueId }),
+      c.squadPlayers.deleteMany({ leagueId }),
+      c.scoringRules.deleteMany({ leagueId }),
+      c.ruleProposals.deleteMany({ leagueId }),
+      c.comments.deleteMany({ leagueId }),
+      c.auditLogs.deleteMany({ leagueId }),
+    ]);
+    res.json({ ok: true, message: `Deleted league "${league.name}".` });
+  });
+
   // --- AUTH ---
   router.get("/auth/me", (req: AuthedRequest, res) => {
     if (!req.user) {
@@ -97,6 +195,7 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
         name: req.user.name,
         avatarEmoji: req.user.avatarEmoji,
         avatarColor: req.user.avatarColor,
+        isSuperAdmin: isSuperAdmin(req.user),
       },
       googleEnabled: Boolean(process.env.GOOGLE_CLIENT_ID),
     });

@@ -274,6 +274,28 @@ export function requireAdmin(leagueIdParam = "id") {
   };
 }
 
+export function isSuperAdmin(user?: UserDoc | null): boolean {
+  if (!user?.username) return false;
+  const raw = process.env.SUPER_ADMIN_USERNAMES ?? "";
+  const allowed = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return allowed.includes(user.username.toLowerCase());
+}
+
+export function requireSuperAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({ ok: false, code: "UNAUTHENTICATED", message: "Sign in required." });
+    return;
+  }
+  if (!isSuperAdmin(req.user)) {
+    res.status(403).json({ ok: false, code: "FORBIDDEN", message: "Super admin access required." });
+    return;
+  }
+  next();
+}
+
 // Lightweight in-memory rate limiter per key
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
