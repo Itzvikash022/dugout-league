@@ -12,6 +12,7 @@
     "migrate": "tsx src/scripts/migrate.ts",
     "seed": "tsx src/scripts/seed.ts",
     "seed:squads": "tsx src/scripts/seedSquads.ts",
+    "fetch:photos": "tsx src/scripts/fetchPlayerPhotos.ts",
     "ingest": "tsx src/ingest/cli.ts",
     "replay:reset": "tsx src/scripts/replayReset.ts",
     "seed:dryrun": "tsx src/scripts/seedDryRun2026.ts",
