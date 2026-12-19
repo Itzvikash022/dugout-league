@@ -165,6 +165,8 @@ export const DEFAULT_SCORING_RULES: ScoringRulesMap = {
 export interface UserDoc {
   _id: string;
   email: string;
+  username?: string;
+  pinHash?: string;
   name: string;
   avatarEmoji?: string;
   avatarColor?: string;

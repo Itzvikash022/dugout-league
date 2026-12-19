@@ -19,6 +19,71 @@ export function hashToken(raw: string): string {
   return crypto.createHash("sha256").update(`${raw}:${secret}`).digest("hex");
 }
 
+export function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function hashPin(pin: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(pin, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+export function verifyPin(pin: string, stored: string): boolean {
+  const parts = stored.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  const keyBuf = Buffer.from(keyHex, "hex");
+  const derived = crypto.scryptSync(pin, salt, keyBuf.length);
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+export async function createUserWithPin(input: {
+  name: string;
+  username: string;
+  pin: string;
+}): Promise<{ user?: UserDoc; error?: string }> {
+  const username = normalizeUsername(input.username);
+  const c = cols();
+  const existing = await c.users.findOne({ username });
+  if (existing) {
+    return { error: "Username is already taken. Choose another or sign in." };
+  }
+  const now = new Date();
+  const displayName = input.name.trim().slice(0, 40);
+  const idx = Math.abs(displayName.charCodeAt(0) + username.length);
+  const user: UserDoc = {
+    _id: nanoid(12),
+    email: `${username}@dugout.local`,
+    username,
+    pinHash: hashPin(input.pin),
+    name: displayName,
+    avatarColor: AVATAR_COLORS[idx % AVATAR_COLORS.length],
+    avatarEmoji: AVATAR_EMOJIS[idx % AVATAR_EMOJIS.length],
+    createdAt: now,
+    updatedAt: now,
+  };
+  await c.users.insertOne(user);
+  return { user };
+}
+
+export async function authenticateUserWithPin(
+  username: string,
+  pin: string
+): Promise<{ user?: UserDoc; error?: string }> {
+  const normalized = normalizeUsername(username);
+  const user = await cols().users.findOne({ username: normalized });
+  if (!user || !user.pinHash) {
+    return { error: "Invalid username or PIN code." };
+  }
+  if (!verifyPin(pin, user.pinHash)) {
+    return { error: "Invalid username or PIN code." };
+  }
+  return { user };
+}
+
 export async function createOrGetUserByEmail(email: string, name?: string, googleId?: string): Promise<UserDoc> {
   const normalized = email.trim().toLowerCase();
   const c = cols();

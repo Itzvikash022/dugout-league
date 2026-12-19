@@ -6,6 +6,40 @@ export const magicLinkSchema = z.object({
   name: z.string().trim().min(1).max(60).optional(),
 });
 
+const usernameField = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(3, "Username must be at least 3 characters.")
+  .max(24, "Username must be 24 characters or fewer.")
+  .regex(/^[a-z0-9][a-z0-9_.-]*$/, "Use only letters, numbers, dots, hyphens, or underscores.");
+
+const pinField = z
+  .string()
+  .trim()
+  .regex(/^\d{4,6}$/, "PIN must be 4 to 6 digits.");
+
+export const checkUsernameSchema = z.object({
+  username: usernameField,
+});
+
+export const pinRegisterSchema = z
+  .object({
+    name: z.string().trim().min(1, "Display name is required.").max(40, "Display name too long."),
+    username: usernameField,
+    pin: pinField,
+    confirmPin: pinField,
+  })
+  .refine((data) => data.pin === data.confirmPin, {
+    message: "PIN codes do not match.",
+    path: ["confirmPin"],
+  });
+
+export const pinLoginSchema = z.object({
+  username: usernameField,
+  pin: pinField,
+});
+
 export const updateProfileSchema = z.object({
   name: z.string().trim().min(1).max(60),
   avatarEmoji: z.string().trim().max(8).optional(),

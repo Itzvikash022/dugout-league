@@ -6,6 +6,7 @@ import { normalizeFranchise, normalizePlayerName } from "../lib/auctionMath";
 import { clearStandingsCache, computeLeagueStandings, getPresetRules } from "../lib/scoring";
 import {
   castVoteSchema,
+  checkUsernameSchema,
   commentSchema,
   createLeagueSchema,
   joinLeagueSchema,
@@ -13,6 +14,8 @@ import {
   magicLinkSchema,
   main11Schema,
   nominateSchema,
+  pinLoginSchema,
+  pinRegisterSchema,
   placeBidSchema,
   playerInputSchema,
   ruleVoteSchema,
@@ -30,13 +33,16 @@ import {
 } from "../lib/types";
 import {
   type AuthedRequest,
+  authenticateUserWithPin,
   checkRateLimit,
   clearSessionCookie,
   consumeMagicLink,
   createOrGetUserByEmail,
   createSession,
+  createUserWithPin,
   deleteSession,
   issueMagicLink,
+  normalizeUsername,
   requireAdmin,
   requireMember,
   requireSession,
@@ -87,11 +93,101 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
       user: {
         _id: req.user._id,
         email: req.user.email,
+        username: req.user.username ?? null,
         name: req.user.name,
         avatarEmoji: req.user.avatarEmoji,
         avatarColor: req.user.avatarColor,
       },
       googleEnabled: Boolean(process.env.GOOGLE_CLIENT_ID),
+    });
+  });
+
+  router.post("/auth/check-username", async (req, res) => {
+    const parsed = checkUsernameSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: parsed.error.issues[0]?.message ?? "Invalid username." });
+      return;
+    }
+    const username = normalizeUsername(parsed.data.username);
+    const existing = await cols().users.findOne({ username }, { projection: { _id: 1, name: 1 } });
+    res.json({
+      ok: true,
+      username,
+      available: !existing,
+      exists: Boolean(existing),
+    });
+  });
+
+  router.post("/auth/register", async (req, res) => {
+    const ipKey = `reg:${req.ip ?? "anon"}`;
+    if (!checkRateLimit(ipKey, 20, 60_000)) {
+      res.status(429).json({ ok: false, message: "Too many attempts. Please wait a minute." });
+      return;
+    }
+    const parsed = pinRegisterSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: parsed.error.issues[0]?.message ?? "Invalid input." });
+      return;
+    }
+    try {
+      const result = await createUserWithPin({
+        name: sanitizeText(parsed.data.name),
+        username: parsed.data.username,
+        pin: parsed.data.pin,
+      });
+      if (!result.user) {
+        res.status(409).json({ ok: false, message: result.error ?? "Username already taken." });
+        return;
+      }
+      const { token: sessionToken, expiresAt } = await createSession(result.user._id);
+      setSessionCookie(res, sessionToken, expiresAt);
+      res.status(201).json({
+        ok: true,
+        user: {
+          _id: result.user._id,
+          username: result.user.username,
+          name: result.user.name,
+          avatarEmoji: result.user.avatarEmoji,
+          avatarColor: result.user.avatarColor,
+        },
+      });
+    } catch (err: unknown) {
+      const code = (err as { code?: number }).code;
+      if (code === 11000) {
+        res.status(409).json({ ok: false, message: "Username is already taken. Choose another." });
+        return;
+      }
+      res.status(500).json({ ok: false, message: (err as Error).message });
+    }
+  });
+
+  router.post("/auth/login", async (req, res) => {
+    const parsed = pinLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: parsed.error.issues[0]?.message ?? "Invalid username or PIN." });
+      return;
+    }
+    const rateKey = `login:${req.ip ?? "anon"}:${normalizeUsername(parsed.data.username)}`;
+    if (!checkRateLimit(rateKey, 15, 60_000)) {
+      res.status(429).json({ ok: false, message: "Too many PIN attempts. Please wait a minute." });
+      return;
+    }
+    const result = await authenticateUserWithPin(parsed.data.username, parsed.data.pin);
+    if (!result.user) {
+      res.status(401).json({ ok: false, message: result.error ?? "Invalid username or PIN code." });
+      return;
+    }
+    const { token: sessionToken, expiresAt } = await createSession(result.user._id);
+    setSessionCookie(res, sessionToken, expiresAt);
+    res.json({
+      ok: true,
+      user: {
+        _id: result.user._id,
+        username: result.user.username,
+        name: result.user.name,
+        avatarEmoji: result.user.avatarEmoji,
+        avatarColor: result.user.avatarColor,
+      },
     });
   });
 

@@ -1,8 +1,9 @@
 import Link from "next/link";
-import { ArrowRight, ChevronDown, Sparkles } from "lucide-react";
+import { ArrowRight, Sparkles } from "lucide-react";
 import { HomeHeader } from "@/components/HomeHeader";
 import { DemoAuctionDeck } from "@/components/DemoAuctionDeck";
 import { FeatureShowcase } from "@/components/FeatureShowcase";
+import { ExploreScrollButton } from "@/components/ExploreScrollButton";
 
 export default function HomePage() {
   return (
@@ -68,14 +69,7 @@ export default function HomePage() {
         </div>
 
         {/* Scroll hint */}
-        <a
-          href="#features"
-          aria-label="Scroll to features"
-          className="absolute bottom-5 left-1/2 z-10 hidden -translate-x-1/2 flex-col items-center gap-1 text-[11px] font-medium uppercase tracking-widest text-text-dim transition hover:text-white md:flex"
-        >
-          <span>Explore</span>
-          <ChevronDown className="h-4 w-4 animate-bounce" />
-        </a>
+        <ExploreScrollButton />
       </section>
 
       {/* Scrollable Feature Cards Below */}

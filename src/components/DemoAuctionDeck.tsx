@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Swiper, SwiperSlide } from "swiper/react";
 import { EffectCards, Autoplay, Navigation, Keyboard } from "swiper/modules";
 import type { Swiper as SwiperType } from "swiper";
@@ -151,154 +151,177 @@ const DEMO_CARDS: DemoLotCard[] = [
   },
 ];
 
+function LotCardFace({ card }: { card: DemoLotCard }) {
+  return (
+    <div className="relative overflow-hidden rounded-2xl border border-white/15 bg-[#0f1623]/95 shadow-[0_24px_70px_-15px_rgba(0,0,0,0.85)] backdrop-blur-xl">
+      <div className={`h-1.5 w-full bg-gradient-to-r ${card.accentBar}`} />
+
+      <div className="p-5 sm:p-6 space-y-5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded-pill border border-emerald-400/35 bg-emerald-500/15 px-3 py-1 text-[11px] font-bold tracking-wider text-emerald-300">
+            <Radio className="h-3 w-3 animate-pulse" />
+            LIVE DEMO
+          </span>
+          <span className="font-mono text-xs font-medium tracking-wider text-text-dim">
+            {card.round} · {card.lot}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-4 sm:gap-5">
+          <div className="relative shrink-0">
+            <img
+              src={card.image}
+              alt={card.name}
+              className="h-28 w-28 sm:h-32 sm:w-32 rounded-xl border border-white/15 object-cover shadow-lg"
+            />
+            <span className="absolute -bottom-2 -right-2 inline-flex items-center gap-1 rounded-pill border border-white/15 bg-bg px-2 py-0.5 font-mono text-[10px] font-bold text-tertiary shadow">
+              <Sparkles className="h-2.5 w-2.5" />
+              {card.bidsCount} bids
+            </span>
+          </div>
+
+          <div className="min-w-0 flex-1 space-y-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-pill border px-2.5 py-0.5 text-[11px] font-bold tracking-wider ${card.franchiseBadge}`}
+            >
+              {card.franchise} · {card.role}
+            </span>
+            <h2 className="truncate font-display text-3xl sm:text-4xl font-bold leading-none text-white">
+              {card.name}
+            </h2>
+            <div className="flex items-center gap-1.5 text-xs text-text-muted">
+              <UserCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+              <span className="truncate">
+                Leading: <strong className="text-white">{card.leader}</strong>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-white/10 bg-surface-low/90 p-3.5 space-y-2.5">
+          <div className="flex items-end justify-between gap-2">
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-widest text-text-dim">
+                Current Bid
+              </div>
+              <div className="font-mono text-2xl sm:text-3xl font-bold leading-tight text-tertiary tabular-nums">
+                {card.currentBid}
+              </div>
+            </div>
+            <div className="text-right">
+              <div className="text-[10px] font-semibold uppercase tracking-widest text-text-dim">
+                Base Price
+              </div>
+              <div className="font-mono text-sm font-semibold text-text-muted tabular-nums">
+                {card.basePrice}
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="inline-flex items-center gap-1 text-text-muted">
+                <Clock className="h-3 w-3 text-primary" />
+                Reset Timer
+              </span>
+              <span className="font-mono font-bold text-primary tabular-nums">
+                00:0{card.timerSec}s
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-primary to-amber-400"
+                style={{ width: `${card.timerPct}%` }}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2.5 text-center">
+          {card.stats.map((st) => (
+            <div
+              key={st.label}
+              className="rounded-lg border border-white/5 bg-surface-low/80 px-2 py-2.5"
+            >
+              <div className={`font-mono text-lg font-bold leading-tight tabular-nums ${st.tone}`}>
+                {st.value}
+              </div>
+              <div className="mt-0.5 text-[11px] text-text-dim">{st.label}</div>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-text-muted">
+            <TrendingUp className="h-3.5 w-3.5 text-secondary" />
+            Swipe card to preview next lot
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-pill bg-primary/20 border border-primary/40 px-3 py-1 text-xs font-bold text-primary">
+            <Gavel className="h-3.5 w-3.5" />
+            +0.25 Cr
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function DemoAuctionDeck() {
+  const [mounted, setMounted] = useState(false);
+  const [ready, setReady] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [swiperRef, setSwiperRef] = useState<SwiperType | null>(null);
 
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
   return (
     <div className="relative mx-auto w-full max-w-[440px] px-4 sm:px-6 lg:max-w-[470px]">
-      <Swiper
-        effect="cards"
-        grabCursor
-        modules={[EffectCards, Autoplay, Navigation, Keyboard]}
-        keyboard={{ enabled: true }}
-        autoplay={{
-          delay: 4200,
-          disableOnInteraction: true,
-          pauseOnMouseEnter: true,
-        }}
-        cardsEffect={{
-          perSlideOffset: 10,
-          perSlideRotate: 4,
-          rotate: true,
-          slideShadows: true,
-        }}
-        onSwiper={setSwiperRef}
-        onSlideChange={(s) => setActiveIndex(s.activeIndex)}
-        className="w-full select-none !overflow-visible"
-      >
-        {DEMO_CARDS.map((card) => (
-          <SwiperSlide key={card.id} className="rounded-2xl">
-            <div className="relative overflow-hidden rounded-2xl border border-white/15 bg-[#0f1623]/95 shadow-[0_24px_70px_-15px_rgba(0,0,0,0.85)] backdrop-blur-xl">
-              {/* Top franchise accent bar */}
-              <div className={`h-1.5 w-full bg-gradient-to-r ${card.accentBar}`} />
+      <div className="relative">
+        {/* Static first-card placeholder until Swiper finishes EffectCards init */}
+        {!ready && (
+          <div className="w-full">
+            <LotCardFace card={DEMO_CARDS[0]} />
+          </div>
+        )}
 
-              <div className="p-5 sm:p-6 space-y-5">
-                {/* Header row */}
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 rounded-pill border border-emerald-400/35 bg-emerald-500/15 px-3 py-1 text-[11px] font-bold tracking-wider text-emerald-300">
-                    <Radio className="h-3 w-3 animate-pulse" />
-                    LIVE DEMO
-                  </span>
-                  <span className="font-mono text-xs font-medium tracking-wider text-text-dim">
-                    {card.round} · {card.lot}
-                  </span>
-                </div>
-
-                {/* Player profile block */}
-                <div className="flex items-center gap-4 sm:gap-5">
-                  <div className="relative shrink-0">
-                    <img
-                      src={card.image}
-                      alt={card.name}
-                      className="h-28 w-28 sm:h-32 sm:w-32 rounded-xl border border-white/15 object-cover shadow-lg"
-                    />
-                    <span className="absolute -bottom-2 -right-2 inline-flex items-center gap-1 rounded-pill border border-white/15 bg-bg px-2 py-0.5 font-mono text-[10px] font-bold text-tertiary shadow">
-                      <Sparkles className="h-2.5 w-2.5" />
-                      {card.bidsCount} bids
-                    </span>
-                  </div>
-
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-pill border px-2.5 py-0.5 text-[11px] font-bold tracking-wider ${card.franchiseBadge}`}
-                    >
-                      {card.franchise} · {card.role}
-                    </span>
-                    <h2 className="truncate font-display text-3xl sm:text-4xl font-bold leading-none text-white">
-                      {card.name}
-                    </h2>
-                    <div className="flex items-center gap-1.5 text-xs text-text-muted">
-                      <UserCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                      <span className="truncate">
-                        Leading: <strong className="text-white">{card.leader}</strong>
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Bid panel */}
-                <div className="rounded-xl border border-white/10 bg-surface-low/90 p-3.5 space-y-2.5">
-                  <div className="flex items-end justify-between gap-2">
-                    <div>
-                      <div className="text-[10px] font-semibold uppercase tracking-widest text-text-dim">
-                        Current Bid
-                      </div>
-                      <div className="font-mono text-2xl sm:text-3xl font-bold leading-tight text-tertiary tabular-nums">
-                        {card.currentBid}
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-[10px] font-semibold uppercase tracking-widest text-text-dim">
-                        Base Price
-                      </div>
-                      <div className="font-mono text-sm font-semibold text-text-muted tabular-nums">
-                        {card.basePrice}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Countdown progress */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="inline-flex items-center gap-1 text-text-muted">
-                        <Clock className="h-3 w-3 text-primary" />
-                        Reset Timer
-                      </span>
-                      <span className="font-mono font-bold text-primary tabular-nums">
-                        00:0{card.timerSec}s
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-primary to-amber-400"
-                        style={{ width: `${card.timerPct}%` }}
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Stats strip */}
-                <div className="grid grid-cols-3 gap-2.5 text-center">
-                  {card.stats.map((st) => (
-                    <div
-                      key={st.label}
-                      className="rounded-lg border border-white/5 bg-surface-low/80 px-2 py-2.5"
-                    >
-                      <div className={`font-mono text-lg font-bold leading-tight tabular-nums ${st.tone}`}>
-                        {st.value}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-text-dim">{st.label}</div>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Mock quick actions bar */}
-                <div className="flex items-center justify-between gap-2 pt-0.5">
-                  <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-text-muted">
-                    <TrendingUp className="h-3.5 w-3.5 text-secondary" />
-                    Swipe card to preview next lot
-                  </div>
-                  <span className="inline-flex items-center gap-1 rounded-pill bg-primary/20 border border-primary/40 px-3 py-1 text-xs font-bold text-primary">
-                    <Gavel className="h-3.5 w-3.5" />
-                    +0.25 Cr
-                  </span>
-                </div>
-              </div>
-            </div>
-          </SwiperSlide>
-        ))}
-      </Swiper>
+        {mounted && (
+          <div
+            className={`transition-opacity duration-200 ${
+              ready ? "opacity-100" : "opacity-0 pointer-events-none absolute inset-0"
+            }`}
+          >
+            <Swiper
+              effect="cards"
+              grabCursor
+              modules={[EffectCards, Autoplay, Navigation, Keyboard]}
+              keyboard={{ enabled: true }}
+              autoplay={{
+                delay: 4200,
+                disableOnInteraction: true,
+                pauseOnMouseEnter: true,
+              }}
+              cardsEffect={{
+                perSlideOffset: 10,
+                perSlideRotate: 4,
+                rotate: true,
+                slideShadows: true,
+              }}
+              onInit={() => setReady(true)}
+              onSwiper={setSwiperRef}
+              onSlideChange={(s) => setActiveIndex(s.activeIndex)}
+              className="w-full select-none !overflow-visible"
+            >
+              {DEMO_CARDS.map((card) => (
+                <SwiperSlide key={card.id} className="rounded-2xl">
+                  <LotCardFace card={card} />
+                </SwiperSlide>
+              ))}
+            </Swiper>
+          </div>
+        )}
+      </div>
 
       {/* Deck controls */}
       <div className="mt-5 flex items-center justify-between px-1">

@@ -6,6 +6,7 @@ export async function ensureIndexes(db: Db): Promise<void> {
 
   await Promise.all([
     c.users.createIndex({ email: 1 }, { unique: true }),
+    c.users.createIndex({ username: 1 }, { unique: true, sparse: true }),
     c.sessions.createIndex({ tokenHash: 1 }, { unique: true }),
     c.sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     c.verificationTokens.createIndex({ tokenHash: 1 }, { unique: true }),

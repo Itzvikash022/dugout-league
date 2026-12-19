@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Plus, KeyRound, LogOut, Trophy, ArrowRight } from "lucide-react";
+import { Plus, KeyRound, LogOut, Trophy, ArrowRight, Loader2 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 
 interface LeagueRow {
@@ -36,8 +36,9 @@ export default function LeaguesPage() {
       setUser(me.user);
       const res = await apiFetch<{ ok: boolean; leagues: LeagueRow[] }>("/api/leagues");
       setLeagues(res.leagues ?? []);
-    } finally {
       setLoading(false);
+    } catch {
+      router.replace("/auth");
     }
   }
 
@@ -79,7 +80,11 @@ export default function LeaguesPage() {
   }
 
   if (loading) {
-    return <div className="p-10 text-center text-text-muted">Loading leagues...</div>;
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-bg">
+        <Loader2 className="h-7 w-7 animate-spin text-primary" />
+      </main>
+    );
   }
 
   return (
