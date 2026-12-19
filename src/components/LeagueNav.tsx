@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Trophy, Gavel, Users, CalendarDays, Scale, Shield, Bell, LayoutGrid } from "lucide-react";
@@ -16,14 +16,22 @@ export function LeagueNav({ leagueId, leagueName, leagueStatus }: LeagueNavProps
   const pathname = usePathname();
   const router = useRouter();
   const base = `/leagues/${leagueId}`;
+  const [canSeeAdmin, setCanSeeAdmin] = useState(false);
 
   useEffect(() => {
     let active = true;
-    apiFetch<{ ok: boolean; user: { _id: string } | null }>("/api/auth/me")
-      .then((res) => {
-        if (active && !res.user) {
+    Promise.all([
+      apiFetch<{ ok: boolean; user: { _id: string; isSuperAdmin?: boolean } | null }>("/api/auth/me"),
+      apiFetch<{ ok: boolean; myMembership?: { role: string } }>(`/api/leagues/${leagueId}`),
+    ])
+      .then(([me, lg]) => {
+        if (!active) return;
+        if (!me.user) {
           router.replace("/");
+          return;
         }
+        const admin = Boolean(me.user.isSuperAdmin || lg.myMembership?.role === "admin");
+        setCanSeeAdmin(admin);
       })
       .catch(() => {
         if (active) router.replace("/");
@@ -31,7 +39,7 @@ export function LeagueNav({ leagueId, leagueName, leagueStatus }: LeagueNavProps
     return () => {
       active = false;
     };
-  }, [router]);
+  }, [router, leagueId]);
 
   const links = [
     { href: base, label: "Board", icon: Trophy },
@@ -40,7 +48,7 @@ export function LeagueNav({ leagueId, leagueName, leagueStatus }: LeagueNavProps
     { href: `${base}/squad`, label: "Squad", icon: Users },
     { href: `${base}/matches`, label: "Matches", icon: CalendarDays },
     { href: `${base}/regret`, label: "Regret", icon: Scale },
-    { href: `${base}/admin`, label: "Admin", icon: Shield },
+    ...(canSeeAdmin ? [{ href: `${base}/admin`, label: "Admin", icon: Shield }] : []),
   ];
 
   const isActive = (href: string) =>
