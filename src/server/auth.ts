@@ -156,6 +156,45 @@ export async function getUserFromToken(rawToken?: string | null): Promise<UserDo
   return user;
 }
 
+export function normalizeIdentifier(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export async function findUserByIdentifier(raw: string): Promise<UserDoc | null> {
+  const id = normalizeIdentifier(raw);
+  if (!id) return null;
+  return cols().users.findOne({
+    $or: [{ identifier: id }, { email: id }, { username: id }],
+  });
+}
+
+export async function createUserByIdentifier(rawIdentifier: string, rawDisplayName: string): Promise<UserDoc> {
+  const identifier = normalizeIdentifier(rawIdentifier);
+  const displayName = rawDisplayName.trim().slice(0, 24);
+  const now = new Date();
+  const isEmail = identifier.includes("@");
+  const idx = Math.abs((displayName.charCodeAt(0) || 65) + identifier.length);
+  const user: UserDoc = {
+    _id: nanoid(12),
+    identifier,
+    email: isEmail ? identifier : `${identifier.replace(/[^a-z0-9._-]/g, "_")}@dugout.local`,
+    username: isEmail ? undefined : identifier,
+    name: displayName,
+    avatarColor: AVATAR_COLORS[idx % AVATAR_COLORS.length],
+    avatarEmoji: AVATAR_EMOJIS[idx % AVATAR_EMOJIS.length],
+    createdAt: now,
+    updatedAt: now,
+  };
+  await cols().users.insertOne(user);
+  return user;
+}
+
+export async function deleteAllUserSessions(userId: string): Promise<number> {
+  invalidateUserCache(userId);
+  const res = await cols().sessions.deleteMany({ userId });
+  return res.deletedCount;
+}
+
 export async function deleteSession(rawToken?: string | null): Promise<void> {
   if (!rawToken) return;
   const tokenHash = hashToken(rawToken);

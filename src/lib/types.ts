@@ -166,6 +166,7 @@ export interface UserDoc {
   _id: string;
   email: string;
   username?: string;
+  identifier?: string;
   pinHash?: string;
   name: string;
   avatarEmoji?: string;
@@ -237,10 +238,30 @@ export interface PlayerDoc {
   role: PlayerRole;
   nationality?: string;
   basePrice: number;
+  basePriceOverride?: number | null;
+  iplStatus?: string;
+  iplPriceCr?: number | null;
   cricsheetId: string | null;
   mappingStatus: MappingStatus;
   active: boolean;
+  version?: number;
   createdAt: Date;
+  updatedAt?: Date;
+}
+
+export interface PlayerCatalogDoc {
+  _id: string;
+  normalizedName: string;
+  name: string;
+  franchise: string;
+  role: PlayerRole;
+  nationality: string;
+  iplStatus: string;
+  iplPriceCr: number;
+  cricsheetId: string | null;
+  mappingStatus: MappingStatus;
+  version: number;
+  updatedAt: Date;
 }
 
 export interface LotDoc {

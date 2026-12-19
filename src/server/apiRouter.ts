@@ -39,12 +39,16 @@ import {
   consumeMagicLink,
   createOrGetUserByEmail,
   createSession,
+  createUserByIdentifier,
   createUserWithPin,
+  deleteAllUserSessions,
   deleteSession,
+  findUserByIdentifier,
   hashPin,
   invalidateUserCache,
   isSuperAdmin,
   issueMagicLink,
+  normalizeIdentifier,
   normalizeUsername,
   requireAdmin,
   requireMember,
@@ -52,7 +56,9 @@ import {
   requireSuperAdmin,
   SESSION_COOKIE_NAME,
   setSessionCookie,
+  verifyPin,
 } from "./auth";
+import { getSeasonStatus, isMatchDataEnabled, isOAuthEnabled, isPushEnabled, isSmtpEnabled } from "../lib/flags";
 import { logAudit, notifyLeague } from "./audit";
 import { auctionService } from "./auctionService";
 import { getPerfSnapshot } from "./perf";
@@ -76,6 +82,102 @@ function generateCode(): string {
 
 export function createApiRouter(emitToLeague: (leagueId: string, event: string, payload: unknown) => void): Router {
   const router = Router();
+
+  // Public app config / feature flags (no secrets, zero external calls)
+  router.get("/config", (_req, res) => {
+    res.json({
+      ok: true,
+      matchDataEnabled: isMatchDataEnabled(),
+      pushEnabled: isPushEnabled(),
+      oauthEnabled: isOAuthEnabled(),
+      smtpEnabled: isSmtpEnabled(),
+      season: getSeasonStatus(),
+    });
+  });
+
+  // --- UNIFIED CONTINUE LOGIN FLOW (no password, no email, no OAuth) ---
+  router.post("/auth/continue", async (req, res) => {
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    if (!checkRateLimit(`continue:ip:${ip}`, 30, 60_000)) {
+      res.status(429).json({ ok: false, message: "Too many login attempts. Wait a minute and try again." });
+      return;
+    }
+
+    const identifier = normalizeIdentifier(String(req.body?.identifier ?? ""));
+    if (!identifier || identifier.length < 2 || identifier.length > 80) {
+      res.status(400).json({ ok: false, message: "Enter an email or username (at least 2 characters)." });
+      return;
+    }
+    if (!checkRateLimit(`continue:id:${identifier}`, 15, 60_000)) {
+      res.status(429).json({ ok: false, message: "Too many attempts for this account. Wait a minute and try again." });
+      return;
+    }
+
+    const existing = await findUserByIdentifier(identifier);
+    if (existing) {
+      if (existing.pinHash) {
+        const pin = typeof req.body?.pin === "string" ? req.body.pin.trim() : "";
+        if (!pin) {
+          res.json({ ok: true, step: "pin", name: existing.name });
+          return;
+        }
+        if (!verifyPin(pin, existing.pinHash)) {
+          res.status(401).json({ ok: false, step: "pin", message: "Incorrect PIN. Try again." });
+          return;
+        }
+      }
+      const { token, expiresAt } = await createSession(existing._id);
+      setSessionCookie(res, token, expiresAt);
+      res.json({
+        ok: true,
+        step: "done",
+        user: { _id: existing._id, name: existing.name, identifier: existing.identifier ?? existing.username ?? existing.email },
+      });
+      return;
+    }
+
+    const displayName = typeof req.body?.displayName === "string" ? sanitizeText(req.body.displayName).trim() : "";
+    if (!displayName) {
+      res.json({ ok: true, step: "register" });
+      return;
+    }
+    if (displayName.length < 2 || displayName.length > 24) {
+      res.status(400).json({ ok: false, step: "register", message: "Display name must be 2 to 24 characters." });
+      return;
+    }
+
+    const user = await createUserByIdentifier(identifier, displayName);
+    const { token, expiresAt } = await createSession(user._id);
+    setSessionCookie(res, token, expiresAt);
+    res.status(201).json({
+      ok: true,
+      step: "done",
+      user: { _id: user._id, name: user.name, identifier: user.identifier },
+    });
+  });
+
+  router.post("/auth/logout-all", requireSession, async (req: AuthedRequest, res) => {
+    await deleteAllUserSessions(req.user!._id);
+    clearSessionCookie(res);
+    res.json({ ok: true, message: "Signed out of all devices." });
+  });
+
+  router.post("/auth/pin", requireSession, async (req: AuthedRequest, res) => {
+    const pin = typeof req.body?.pin === "string" ? req.body.pin.trim() : "";
+    if (pin === "") {
+      await cols().users.updateOne({ _id: req.user!._id }, { $unset: { pinHash: "" }, $set: { updatedAt: new Date() } });
+      invalidateUserCache(req.user!._id);
+      res.json({ ok: true, message: "PIN removed." });
+      return;
+    }
+    if (!/^\d{4,6}$/.test(pin)) {
+      res.status(400).json({ ok: false, message: "PIN must be 4 to 6 digits." });
+      return;
+    }
+    await cols().users.updateOne({ _id: req.user!._id }, { $set: { pinHash: hashPin(pin), updatedAt: new Date() } });
+    invalidateUserCache(req.user!._id);
+    res.json({ ok: true, message: "PIN saved." });
+  });
 
   // Health (cheap, unauthenticated)
   router.get("/healthz", async (_req, res) => {
@@ -210,6 +312,11 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
         };
       }),
     });
+  });
+
+  router.post("/super-admin/users/:userId/logout-all", requireSuperAdmin, async (req, res) => {
+    const count = await deleteAllUserSessions(req.params.userId);
+    res.json({ ok: true, message: `Signed out ${count} session(s).` });
   });
 
   router.post("/super-admin/users/:userId/reset-pin", requireSuperAdmin, async (req, res) => {
@@ -861,8 +968,10 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
 
       if (!dryRun && valid.length > 0) {
         await cols().players.insertMany(valid);
-        const { autoMapUnmappedPlayers } = await import("../ingest");
-        await autoMapUnmappedPlayers();
+        if (isMatchDataEnabled()) {
+          const { autoMapUnmappedPlayers } = await import("../ingest");
+          await autoMapUnmappedPlayers();
+        }
         await logAudit({
           leagueId: req.params.id,
           actorId: req.user!._id,
@@ -878,6 +987,14 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
   });
 
   router.post("/leagues/:id/players/prefill-ipl", requireAdmin(), async (req: AuthedRequest, res) => {
+    if (!isMatchDataEnabled()) {
+      res.status(503).json({
+        ok: false,
+        status: "disabled",
+        message: "Cricsheet prefill is disabled (MATCH_DATA_ENABLED=false). Use the IPL 2027 catalog or CSV import.",
+      });
+      return;
+    }
     try {
       const perTeamRaw = Number(req.body?.perTeam ?? 25);
       const perTeam = Number.isFinite(perTeamRaw) && perTeamRaw > 0 && perTeamRaw <= 30 ? Math.floor(perTeamRaw) : 25;
@@ -899,12 +1016,174 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
     }
   });
 
-  router.delete("/leagues/:id/players/:playerId", requireAdmin(), async (req: AuthedRequest, res) => {
-    await cols().players.updateOne(
-      { _id: req.params.playerId, leagueId: req.params.id },
-      { $set: { active: false } }
+  // --- ADMIN PLAYER MANAGEMENT (edit, bulk move, export, history, delete guard) ---
+  router.get("/leagues/:id/players/export", requireMember(), async (req: AuthedRequest, res) => {
+    const players = await cols()
+      .players.find({ leagueId: req.params.id, active: true })
+      .sort({ franchise: 1, name: 1 })
+      .toArray();
+    const header = "name,franchise,role,nationality,iplStatus,iplPriceCr,basePrice\n";
+    const rows = players
+      .map(
+        (p) =>
+          `"${p.name.replace(/"/g, '""')}",${p.franchise},${p.role},"${(p.nationality ?? "").replace(/"/g, '""')}","${(p.iplStatus ?? "").replace(/"/g, '""')}",${p.iplPriceCr ?? ""},${p.basePrice}`
+      )
+      .join("\n");
+    res.setHeader("Content-Type", "text/csv");
+    res.setHeader("Content-Disposition", `attachment; filename="players-${req.params.id}.csv"`);
+    res.send(header + rows);
+  });
+
+  router.patch("/leagues/:id/players/:playerId", requireAdmin(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const existing = await c.players.findOne({ _id: req.params.playerId, leagueId: req.params.id });
+    if (!existing) {
+      res.status(404).json({ ok: false, message: "Player not found." });
+      return;
+    }
+
+    const expectedVersion = typeof req.body?.expectedVersion === "number" ? req.body.expectedVersion : null;
+    const currentVersion = existing.version ?? 1;
+    if (expectedVersion !== null && expectedVersion !== currentVersion) {
+      res.status(409).json({
+        ok: false,
+        code: "VERSION_CONFLICT",
+        message: "Another admin edited this player. Refresh and try again.",
+        currentVersion,
+      });
+      return;
+    }
+
+    const patch: Partial<PlayerDoc> = { updatedAt: new Date() };
+    const changes: Record<string, { from: unknown; to: unknown }> = {};
+
+    if (typeof req.body?.name === "string" && req.body.name.trim()) {
+      const next = sanitizeText(req.body.name.trim());
+      if (next !== existing.name) {
+        patch.name = next;
+        changes.name = { from: existing.name, to: next };
+      }
+    }
+    if (typeof req.body?.franchise === "string" && req.body.franchise.trim()) {
+      const next = normalizeFranchise(req.body.franchise.trim());
+      if (next !== existing.franchise) {
+        patch.franchise = next;
+        changes.franchise = { from: existing.franchise, to: next };
+      }
+    }
+    const validRoles = new Set<PlayerDoc["role"]>(["Batter", "Bowler", "All-rounder", "Wicketkeeper"]);
+    if (typeof req.body?.role === "string" && validRoles.has(req.body.role as PlayerDoc["role"])) {
+      const next = req.body.role as PlayerDoc["role"];
+      if (next !== existing.role) {
+        patch.role = next;
+        changes.role = { from: existing.role, to: next };
+      }
+    }
+    if (typeof req.body?.nationality === "string") {
+      const next = sanitizeText(req.body.nationality.trim());
+      if (next !== (existing.nationality ?? "")) {
+        patch.nationality = next;
+        changes.nationality = { from: existing.nationality ?? "", to: next };
+      }
+    }
+    if (typeof req.body?.iplStatus === "string") {
+      const next = sanitizeText(req.body.iplStatus.trim());
+      if (next !== (existing.iplStatus ?? "")) {
+        patch.iplStatus = next;
+        changes.iplStatus = { from: existing.iplStatus ?? "", to: next };
+      }
+    }
+    if (typeof req.body?.iplPriceCr === "number" && Number.isFinite(req.body.iplPriceCr) && req.body.iplPriceCr >= 0) {
+      if (req.body.iplPriceCr !== existing.iplPriceCr) {
+        patch.iplPriceCr = req.body.iplPriceCr;
+        changes.iplPriceCr = { from: existing.iplPriceCr ?? null, to: req.body.iplPriceCr };
+      }
+    }
+    if (typeof req.body?.basePrice === "number" && Number.isFinite(req.body.basePrice) && req.body.basePrice > 0) {
+      if (req.body.basePrice !== existing.basePrice) {
+        patch.basePrice = req.body.basePrice;
+        patch.basePriceOverride = req.body.basePrice;
+        changes.basePrice = { from: existing.basePrice, to: req.body.basePrice };
+      }
+    }
+    if (typeof req.body?.active === "boolean" && req.body.active !== existing.active) {
+      patch.active = req.body.active;
+      changes.active = { from: existing.active, to: req.body.active };
+    }
+
+    const updated = await c.players.findOneAndUpdate(
+      { _id: existing._id, leagueId: req.params.id },
+      { $set: patch, $inc: { version: 1 } },
+      { returnDocument: "after" }
     );
-    await logAudit({ leagueId: req.params.id, actorId: req.user!._id, action: "player.removed", targetId: req.params.playerId });
+    await logAudit({
+      leagueId: req.params.id,
+      actorId: req.user!._id,
+      action: "player.updated",
+      targetId: existing._id,
+      details: { actorName: req.user!.name, playerName: existing.name, changes },
+    });
+    res.json({ ok: true, player: updated, changes });
+  });
+
+  router.post("/leagues/:id/players/bulk", requireAdmin(), async (req: AuthedRequest, res) => {
+    const playerIds = Array.isArray(req.body?.playerIds) ? (req.body.playerIds as string[]) : [];
+    if (playerIds.length === 0) {
+      res.status(400).json({ ok: false, message: "Select at least one player." });
+      return;
+    }
+    const patch: Partial<PlayerDoc> = { updatedAt: new Date() };
+    if (typeof req.body?.franchise === "string" && req.body.franchise.trim()) {
+      patch.franchise = normalizeFranchise(req.body.franchise.trim());
+    }
+    if (typeof req.body?.active === "boolean") {
+      patch.active = req.body.active;
+    }
+    const result = await cols().players.updateMany(
+      { leagueId: req.params.id, _id: { $in: playerIds } },
+      { $set: patch, $inc: { version: 1 } }
+    );
+    await logAudit({
+      leagueId: req.params.id,
+      actorId: req.user!._id,
+      action: "player.bulk_updated",
+      details: { actorName: req.user!.name, count: result.modifiedCount, playerIds, patch },
+    });
+    res.json({ ok: true, modifiedCount: result.modifiedCount });
+  });
+
+  router.get("/leagues/:id/players/:playerId/history", requireMember(), async (req: AuthedRequest, res) => {
+    const logs = await cols()
+      .auditLogs.find({ leagueId: req.params.id, targetId: req.params.playerId })
+      .sort({ at: -1 })
+      .limit(50)
+      .toArray();
+    res.json({ ok: true, history: logs });
+  });
+
+  router.delete("/leagues/:id/players/:playerId", requireAdmin(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const league = await c.leagues.findOne({ _id: req.params.id });
+    const owned = await c.squadPlayers.findOne({ leagueId: req.params.id, playerId: req.params.playerId });
+    if (owned && league && league.status !== "SETUP" && league.status !== "LOBBY") {
+      res.status(409).json({
+        ok: false,
+        code: "PLAYER_OWNED",
+        message: "This player belongs to a team. Deactivate or replace them instead of deleting.",
+      });
+      return;
+    }
+    await c.players.updateOne(
+      { _id: req.params.playerId, leagueId: req.params.id },
+      { $set: { active: false, updatedAt: new Date() }, $inc: { version: 1 } }
+    );
+    await logAudit({
+      leagueId: req.params.id,
+      actorId: req.user!._id,
+      action: "player.removed",
+      targetId: req.params.playerId,
+      details: { actorName: req.user!.name },
+    });
     res.json({ ok: true });
   });
 
@@ -1353,6 +1632,40 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
 
   // --- SEASON / STANDINGS / MATCHES / REGRET / H2H / CHARTS / RECAP ---
   router.get("/leagues/:id/standings", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    if (!isMatchDataEnabled()) {
+      const members = await c.memberships.find({ leagueId: req.params.id }).toArray();
+      const season = getSeasonStatus();
+      res.json({
+        ok: true,
+        status: "pending",
+        season,
+        rulesVersion: 1,
+        statsVersion: 0,
+        lastIngestedAt: null,
+        matchCount: 0,
+        standings: members.map((m, i) => ({
+          rank: i + 1,
+          rankDelta: 0,
+          userId: m.userId,
+          teamName: m.teamName,
+          teamColor: m.teamColor,
+          totalPoints: 0,
+          lastMatchPoints: 0,
+          gapToLeader: 0,
+          main11Points: 0,
+          totalWickets: 0,
+          totalRuns: 0,
+          budgetSpent: 0,
+          squadCount: m.squadCount,
+          budgetRemaining: m.budgetRemaining,
+          pointsPerCr: 0,
+        })),
+        players: [],
+        unownedPlayers: [],
+      });
+      return;
+    }
     const data = await getLeagueStandings(req.params.id);
     const etag = `W/"st-${req.params.id}-r${data.rulesVersion}-s${data.statsVersion}"`;
     res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=60");
@@ -1365,6 +1678,40 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
   });
 
   router.get("/leagues/:id/regret", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    if (!isMatchDataEnabled()) {
+      const members = await c.memberships.find({ leagueId: req.params.id }).toArray();
+      const season = getSeasonStatus();
+      res.json({
+        ok: true,
+        status: "pending",
+        season,
+        rulesVersion: 1,
+        statsVersion: 0,
+        lastIngestedAt: null,
+        matchCount: 0,
+        standings: members.map((m, i) => ({
+          rank: i + 1,
+          rankDelta: 0,
+          userId: m.userId,
+          teamName: m.teamName,
+          teamColor: m.teamColor,
+          totalPoints: 0,
+          lastMatchPoints: 0,
+          gapToLeader: 0,
+          main11Points: 0,
+          totalWickets: 0,
+          totalRuns: 0,
+          budgetSpent: 0,
+          squadCount: m.squadCount,
+          budgetRemaining: m.budgetRemaining,
+          pointsPerCr: 0,
+        })),
+        players: [],
+        unownedPlayers: [],
+      });
+      return;
+    }
     const data = await getLeagueStandings(req.params.id);
     const myFlops = data.players
       .filter((p) => p.ownerId === req.user!._id)
@@ -1382,6 +1729,40 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
   router.get("/leagues/:id/h2h", requireMember(), async (req: AuthedRequest, res) => {
     const teamA = String(req.query.teamA ?? "");
     const teamB = String(req.query.teamB ?? "");
+    const c = cols();
+    if (!isMatchDataEnabled()) {
+      const members = await c.memberships.find({ leagueId: req.params.id }).toArray();
+      const season = getSeasonStatus();
+      res.json({
+        ok: true,
+        status: "pending",
+        season,
+        rulesVersion: 1,
+        statsVersion: 0,
+        lastIngestedAt: null,
+        matchCount: 0,
+        standings: members.map((m, i) => ({
+          rank: i + 1,
+          rankDelta: 0,
+          userId: m.userId,
+          teamName: m.teamName,
+          teamColor: m.teamColor,
+          totalPoints: 0,
+          lastMatchPoints: 0,
+          gapToLeader: 0,
+          main11Points: 0,
+          totalWickets: 0,
+          totalRuns: 0,
+          budgetSpent: 0,
+          squadCount: m.squadCount,
+          budgetRemaining: m.budgetRemaining,
+          pointsPerCr: 0,
+        })),
+        players: [],
+        unownedPlayers: [],
+      });
+      return;
+    }
     const data = await getLeagueStandings(req.params.id);
     const a = data.standings.find((t) => t.userId === teamA) ?? data.standings[0] ?? null;
     const b = data.standings.find((t) => t.userId === teamB) ?? data.standings[1] ?? null;
@@ -1396,6 +1777,11 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
 
   router.get("/leagues/:id/matches", requireMember(), async (req: AuthedRequest, res) => {
     const c = cols();
+    if (!isMatchDataEnabled()) {
+      const season = getSeasonStatus();
+      res.json({ ok: true, status: "pending", season, matches: [], lastIngestedAt: null });
+      return;
+    }
     const matches = await c.matches.find({}).sort({ date: -1, _id: -1 }).toArray();
     const data = await getLeagueStandings(req.params.id);
     const enriched = matches.map((m) => {
@@ -1465,6 +1851,40 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
   });
 
   router.get("/leagues/:id/players/:playerId", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    if (!isMatchDataEnabled()) {
+      const members = await c.memberships.find({ leagueId: req.params.id }).toArray();
+      const season = getSeasonStatus();
+      res.json({
+        ok: true,
+        status: "pending",
+        season,
+        rulesVersion: 1,
+        statsVersion: 0,
+        lastIngestedAt: null,
+        matchCount: 0,
+        standings: members.map((m, i) => ({
+          rank: i + 1,
+          rankDelta: 0,
+          userId: m.userId,
+          teamName: m.teamName,
+          teamColor: m.teamColor,
+          totalPoints: 0,
+          lastMatchPoints: 0,
+          gapToLeader: 0,
+          main11Points: 0,
+          totalWickets: 0,
+          totalRuns: 0,
+          budgetSpent: 0,
+          squadCount: m.squadCount,
+          budgetRemaining: m.budgetRemaining,
+          pointsPerCr: 0,
+        })),
+        players: [],
+        unownedPlayers: [],
+      });
+      return;
+    }
     const data = await getLeagueStandings(req.params.id);
     const player = data.players.find((p) => p.playerId === req.params.playerId);
     if (!player) {
@@ -1478,6 +1898,40 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
   });
 
   router.get("/leagues/:id/recap", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    if (!isMatchDataEnabled()) {
+      const members = await c.memberships.find({ leagueId: req.params.id }).toArray();
+      const season = getSeasonStatus();
+      res.json({
+        ok: true,
+        status: "pending",
+        season,
+        rulesVersion: 1,
+        statsVersion: 0,
+        lastIngestedAt: null,
+        matchCount: 0,
+        standings: members.map((m, i) => ({
+          rank: i + 1,
+          rankDelta: 0,
+          userId: m.userId,
+          teamName: m.teamName,
+          teamColor: m.teamColor,
+          totalPoints: 0,
+          lastMatchPoints: 0,
+          gapToLeader: 0,
+          main11Points: 0,
+          totalWickets: 0,
+          totalRuns: 0,
+          budgetSpent: 0,
+          squadCount: m.squadCount,
+          budgetRemaining: m.budgetRemaining,
+          pointsPerCr: 0,
+        })),
+        players: [],
+        unownedPlayers: [],
+      });
+      return;
+    }
     const data = await getLeagueStandings(req.params.id);
     const champion = data.standings[0] ?? null;
     const mvp = [...data.players].sort((a, b) => b.basePoints - a.basePoints)[0] ?? null;
@@ -1504,6 +1958,40 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
 
   router.get("/leagues/:id/export", requireMember(), async (req: AuthedRequest, res) => {
     const format = req.query.format === "csv" ? "csv" : "json";
+    const c = cols();
+    if (!isMatchDataEnabled()) {
+      const members = await c.memberships.find({ leagueId: req.params.id }).toArray();
+      const season = getSeasonStatus();
+      res.json({
+        ok: true,
+        status: "pending",
+        season,
+        rulesVersion: 1,
+        statsVersion: 0,
+        lastIngestedAt: null,
+        matchCount: 0,
+        standings: members.map((m, i) => ({
+          rank: i + 1,
+          rankDelta: 0,
+          userId: m.userId,
+          teamName: m.teamName,
+          teamColor: m.teamColor,
+          totalPoints: 0,
+          lastMatchPoints: 0,
+          gapToLeader: 0,
+          main11Points: 0,
+          totalWickets: 0,
+          totalRuns: 0,
+          budgetSpent: 0,
+          squadCount: m.squadCount,
+          budgetRemaining: m.budgetRemaining,
+          pointsPerCr: 0,
+        })),
+        players: [],
+        unownedPlayers: [],
+      });
+      return;
+    }
     const data = await getLeagueStandings(req.params.id);
     if (format === "csv") {
       const header = "rank,team,points,spent,remaining,squad_count,wickets,runs\n";
@@ -1555,8 +2043,16 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
     res.json({ ok: true, message: "Stat override applied and leaderboard recalculated." });
   });
 
-  // In-app ingestion sync (any league admin, rate-limited 2 min gap)
+  // In-app ingestion sync (disabled behind MATCH_DATA_ENABLED=false)
   router.post("/admin/ingest", requireSession, async (req: AuthedRequest, res) => {
+    if (!isMatchDataEnabled()) {
+      res.status(503).json({
+        ok: false,
+        status: "disabled",
+        message: "Match data sync is currently turned off (MATCH_DATA_ENABLED=false).",
+      });
+      return;
+    }
     const isAnyAdmin = await cols().memberships.findOne({ userId: req.user!._id, role: "admin" });
     if (!isAnyAdmin) {
       res.status(403).json({ ok: false, message: "Only league admins can trigger Cricsheet sync." });
@@ -1601,8 +2097,16 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
     res.json({ ok: true, run });
   });
 
-  // External Cron endpoint
+  // External Cron endpoint (disabled behind MATCH_DATA_ENABLED=false)
   router.post("/cron/ingest", async (req, res) => {
+    if (!isMatchDataEnabled()) {
+      res.status(503).json({
+        ok: false,
+        status: "disabled",
+        message: "Match data sync is currently turned off (MATCH_DATA_ENABLED=false).",
+      });
+      return;
+    }
     const secret = process.env.CRON_SECRET;
     const auth = req.headers.authorization ?? "";
     if (!secret || auth !== `Bearer ${secret}`) {
@@ -1665,6 +2169,10 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
   });
 
   router.post("/notifications/push", requireSession, async (req: AuthedRequest, res) => {
+    if (!isPushEnabled()) {
+      res.status(503).json({ ok: false, status: "disabled", message: "Web push is disabled in offline mode." });
+      return;
+    }
     const sub = req.body;
     if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
       res.status(400).json({ ok: false, message: "Invalid push subscription." });
