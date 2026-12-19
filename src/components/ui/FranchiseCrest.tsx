@@ -1,3 +1,6 @@
+"use client";
+
+import { useState } from "react";
 import { getFranchiseMeta } from "@/lib/franchises";
 
 interface FranchiseCrestProps {
@@ -28,6 +31,23 @@ const SIZE_MAP = {
 export function FranchiseCrest({ code, size = "md", className = "" }: FranchiseCrestProps) {
   const meta = getFranchiseMeta(code);
   const secondary = SECONDARY_COLORS[meta.code] ?? "#FFFFFF";
+  const [logoFailed, setLogoFailed] = useState(false);
+
+  if (!logoFailed) {
+    return (
+      <span
+        aria-label={meta.name}
+        className={`relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-lg bg-surface-low/60 select-none ${SIZE_MAP[size]} ${className}`}
+      >
+        <img
+          src={`/teams/${meta.code}.png`}
+          alt={meta.name}
+          onError={() => setLogoFailed(true)}
+          className="h-full w-full object-contain p-0.5"
+        />
+      </span>
+    );
+  }
 
   return (
     <span

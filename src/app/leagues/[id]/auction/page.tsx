@@ -6,8 +6,9 @@ import dynamic from "next/dynamic";
 import { Pause, Play, RotateCcw, SkipForward, Clock, Wifi, WifiOff, AlertTriangle, Square } from "lucide-react";
 import { LeagueNav } from "@/components/LeagueNav";
 import { AuctionCountdown } from "@/components/AuctionCountdown";
+import { PlayerPhoto } from "@/components/ui/PlayerPhoto";
 import { useLeagueSocket } from "@/hooks/useLeagueSocket";
-import { apiFetch, franchiseBadgeColor, formatCr, roleImage } from "@/lib/api";
+import { apiFetch, franchiseBadgeColor, formatCr } from "@/lib/api";
 import { getNextValidBid, getMaxSafeBid } from "@/lib/auctionMath";
 import type { AuctionSnapshot } from "@/lib/types";
 
@@ -296,12 +297,10 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
                   <>
                     <div className="flex flex-col sm:flex-row gap-5 items-start sm:items-center justify-between">
                       <div className="flex items-center gap-4">
-                        <img
-                          src={roleImage(player.role)}
-                          alt={player.name}
-                          width={112}
-                          height={112}
-                          className="h-24 w-24 md:h-28 md:w-28 rounded-lg object-cover border border-outline-subtle"
+                        <PlayerPhoto
+                          name={player.name}
+                          role={player.role}
+                          className="h-24 w-24 md:h-28 md:w-28 rounded-lg object-cover object-top border border-outline-subtle"
                         />
                         <div>
                           <div className="flex flex-wrap items-center gap-2 mb-1.5">

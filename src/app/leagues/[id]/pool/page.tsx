@@ -6,7 +6,8 @@ import { useSearchParams } from "next/navigation";
 import { Search, LayoutGrid, List, Trash2, Globe, ArrowLeft } from "lucide-react";
 import { LeagueNav } from "@/components/LeagueNav";
 import { FranchiseCrest } from "@/components/ui/FranchiseCrest";
-import { apiFetch, formatCr, roleImage } from "@/lib/api";
+import { PlayerPhoto } from "@/components/ui/PlayerPhoto";
+import { apiFetch, formatCr } from "@/lib/api";
 import { FRANCHISES, getFranchiseMeta, isOverseasPlayer } from "@/lib/franchises";
 import type { PlayerDoc } from "@/lib/types";
 
@@ -205,10 +206,9 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
                   style={{ borderTop: `3px solid ${fm.accent}` }}
                 >
                   <div className="relative aspect-[4/3] w-full bg-surface-low overflow-hidden">
-                    <img
-                      src={roleImage(p.role)}
-                      alt={p.name}
-                      loading="lazy"
+                    <PlayerPhoto
+                      name={p.name}
+                      role={p.role}
                       className="h-full w-full object-cover object-top transition-transform duration-200 group-hover:scale-105"
                     />
                     <div className="absolute top-2 left-2">
