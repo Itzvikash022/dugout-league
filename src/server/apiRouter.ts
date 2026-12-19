@@ -1,0 +1,1333 @@
+import { Router } from "express";
+import { nanoid } from "nanoid";
+import { parse as parseCsv } from "csv-parse/sync";
+import { cols } from "../lib/db";
+import { normalizeFranchise, normalizePlayerName } from "../lib/auctionMath";
+import { clearStandingsCache, computeLeagueStandings, getPresetRules } from "../lib/scoring";
+import {
+  castVoteSchema,
+  commentSchema,
+  createLeagueSchema,
+  joinLeagueSchema,
+  leagueSettingsSchema,
+  magicLinkSchema,
+  main11Schema,
+  nominateSchema,
+  placeBidSchema,
+  playerInputSchema,
+  ruleVoteSchema,
+  sanitizeText,
+  statOverrideSchema,
+  updateProfileSchema,
+  updateRulesSchema,
+} from "../lib/validation";
+import {
+  DEFAULT_LEAGUE_SETTINGS,
+  DEFAULT_SCORING_RULES,
+  type LeagueDoc,
+  type MembershipDoc,
+  type PlayerDoc,
+} from "../lib/types";
+import {
+  type AuthedRequest,
+  checkRateLimit,
+  clearSessionCookie,
+  consumeMagicLink,
+  createOrGetUserByEmail,
+  createSession,
+  deleteSession,
+  issueMagicLink,
+  requireAdmin,
+  requireMember,
+  requireSession,
+  SESSION_COOKIE_NAME,
+  setSessionCookie,
+} from "./auth";
+import { logAudit, notifyLeague } from "./audit";
+import { auctionService } from "./auctionService";
+import { getCurrentRules, getLeagueStandings } from "./standingsService";
+import {
+  castRuleVote,
+  createRuleProposal,
+  expireStaleProposals,
+  withdrawRuleProposal,
+} from "./ruleProposalService";
+import { autoMapUnmappedPlayers, runIngestion } from "../ingest";
+
+const TEAM_COLORS = ["#FF4D4D", "#38BDF8", "#FBBF24", "#22C55E", "#A78BFA", "#FB7185", "#2DD4BF", "#F97316"];
+
+function generateCode(): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let out = "";
+  for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
+export function createApiRouter(emitToLeague: (leagueId: string, event: string, payload: unknown) => void): Router {
+  const router = Router();
+
+  // Health
+  router.get("/healthz", async (_req, res) => {
+    try {
+      await cols().meta.findOne({ _id: "global" });
+      res.json({ ok: true, status: "healthy", serverNow: new Date().toISOString() });
+    } catch {
+      res.status(503).json({ ok: false, status: "degraded" });
+    }
+  });
+
+  // --- AUTH ---
+  router.get("/auth/me", (req: AuthedRequest, res) => {
+    if (!req.user) {
+      res.json({ ok: true, user: null, googleEnabled: Boolean(process.env.GOOGLE_CLIENT_ID) });
+      return;
+    }
+    res.json({
+      ok: true,
+      user: {
+        _id: req.user._id,
+        email: req.user.email,
+        name: req.user.name,
+        avatarEmoji: req.user.avatarEmoji,
+        avatarColor: req.user.avatarColor,
+      },
+      googleEnabled: Boolean(process.env.GOOGLE_CLIENT_ID),
+    });
+  });
+
+  router.post("/auth/magic", async (req, res) => {
+    const parsed = magicLinkSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Enter a valid email address." });
+      return;
+    }
+    try {
+      const result = await issueMagicLink(parsed.data.email, parsed.data.name);
+      res.json({
+        ok: true,
+        message: result.devVerifyUrl
+          ? "Dev mode: click the instant sign-in link below."
+          : "Magic sign-in link sent! Check your email.",
+        devVerifyUrl: result.devVerifyUrl,
+      });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, message: (err as Error).message });
+    }
+  });
+
+  router.get("/auth/verify", async (req, res) => {
+    const token = typeof req.query.token === "string" ? req.query.token : "";
+    const name = typeof req.query.name === "string" ? req.query.name : undefined;
+    if (!token) {
+      res.redirect("/auth?error=invalid_token");
+      return;
+    }
+    const user = await consumeMagicLink(token, name);
+    if (!user) {
+      res.redirect("/auth?error=expired_token");
+      return;
+    }
+    const { token: sessionToken, expiresAt } = await createSession(user._id);
+    setSessionCookie(res, sessionToken, expiresAt);
+    res.redirect("/leagues");
+  });
+
+  // Google OAuth redirect & callback
+  router.get("/auth/google", (_req, res) => {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    const baseUrl = process.env.AUTH_URL ?? "http://localhost:3000";
+    if (!clientId) {
+      res.redirect("/auth?error=google_not_configured");
+      return;
+    }
+    const redirectUri = `${baseUrl}/api/auth/google/callback`;
+    const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    url.searchParams.set("client_id", clientId);
+    url.searchParams.set("redirect_uri", redirectUri);
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("scope", "openid email profile");
+    res.redirect(url.toString());
+  });
+
+  router.get("/auth/google/callback", async (req, res) => {
+    const code = typeof req.query.code === "string" ? req.query.code : "";
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    const baseUrl = process.env.AUTH_URL ?? "http://localhost:3000";
+    if (!code || !clientId || !clientSecret) {
+      res.redirect("/auth?error=google_failed");
+      return;
+    }
+    try {
+      const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: `${baseUrl}/api/auth/google/callback`,
+          grant_type: "authorization_code",
+        }),
+      });
+      const tokens = (await tokenResp.json()) as { access_token?: string };
+      if (!tokens.access_token) throw new Error("No access token");
+      const userResp = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      });
+      const profile = (await userResp.json()) as { email?: string; name?: string; sub?: string };
+      if (!profile.email) throw new Error("No email in profile");
+      const user = await createOrGetUserByEmail(profile.email, profile.name, profile.sub);
+      const { token: sessionToken, expiresAt } = await createSession(user._id);
+      setSessionCookie(res, sessionToken, expiresAt);
+      res.redirect("/leagues");
+    } catch {
+      res.redirect("/auth?error=google_failed");
+    }
+  });
+
+  router.post("/auth/logout", async (req: AuthedRequest, res) => {
+    const token = req.cookies?.[SESSION_COOKIE_NAME];
+    await deleteSession(token);
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  router.patch("/auth/profile", requireSession, async (req: AuthedRequest, res) => {
+    const parsed = updateProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid profile fields." });
+      return;
+    }
+    await cols().users.updateOne(
+      { _id: req.user!._id },
+      {
+        $set: {
+          name: sanitizeText(parsed.data.name),
+          avatarEmoji: parsed.data.avatarEmoji ?? req.user!.avatarEmoji,
+          avatarColor: parsed.data.avatarColor ?? req.user!.avatarColor,
+          updatedAt: new Date(),
+        },
+      }
+    );
+    res.json({ ok: true, message: "Profile updated." });
+  });
+
+  // --- LEAGUES ---
+  router.get("/leagues", requireSession, async (req: AuthedRequest, res) => {
+    const c = cols();
+    const memberships = await c.memberships.find({ userId: req.user!._id }).toArray();
+    const ids = memberships.map((m) => m.leagueId);
+    const leagues = ids.length > 0 ? await c.leagues.find({ _id: { $in: ids } }).sort({ updatedAt: -1 }).toArray() : [];
+    const memberMap = new Map(memberships.map((m) => [m.leagueId, m]));
+    res.json({
+      ok: true,
+      leagues: leagues.map((l) => ({
+        ...l,
+        myRole: memberMap.get(l._id)?.role ?? "manager",
+        myTeamName: memberMap.get(l._id)?.teamName ?? "",
+      })),
+    });
+  });
+
+  router.post("/leagues", requireSession, async (req: AuthedRequest, res) => {
+    const parsed = createLeagueSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid league input.", errors: parsed.error.flatten() });
+      return;
+    }
+    const c = cols();
+    const settings = { ...DEFAULT_LEAGUE_SETTINGS, ...(parsed.data.settings ?? {}) };
+    const now = new Date();
+    const leagueId = nanoid(10);
+    let code = generateCode();
+    while (await c.leagues.findOne({ code })) code = generateCode();
+
+    const league: LeagueDoc = {
+      _id: leagueId,
+      name: sanitizeText(parsed.data.name),
+      code,
+      ownerId: req.user!._id,
+      status: "LOBBY",
+      settings,
+      rulesVersion: 1,
+      paused: false,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const membership: MembershipDoc = {
+      _id: nanoid(12),
+      leagueId,
+      userId: req.user!._id,
+      role: "admin",
+      teamName: sanitizeText(parsed.data.teamName ?? `${req.user!.name}'s XI`),
+      teamColor: parsed.data.teamColor ?? TEAM_COLORS[0],
+      budgetRemaining: settings.budget,
+      squadCount: 0,
+      ready: true,
+      main11PlayerIds: [],
+      main11LockedAt: null,
+      joinedAt: now,
+    };
+
+    await c.leagues.insertOne(league);
+    await c.memberships.insertOne(membership);
+    await c.scoringRules.insertOne({
+      _id: nanoid(12),
+      leagueId,
+      version: 1,
+      rules: DEFAULT_SCORING_RULES,
+      preset: "balanced",
+      changedBy: req.user!._id,
+      note: "Initial default rules",
+      at: now,
+    });
+    await logAudit({ leagueId, actorId: req.user!._id, action: "league.created", details: { name: league.name } });
+
+    res.status(201).json({ ok: true, league, membership });
+  });
+
+  router.post("/leagues/join", requireSession, async (req: AuthedRequest, res) => {
+    const parsed = joinLeagueSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Enter a valid invite code." });
+      return;
+    }
+    const c = cols();
+    const league = await c.leagues.findOne({ code: parsed.data.code });
+    if (!league) {
+      res.status(404).json({ ok: false, message: "No league found with that code." });
+      return;
+    }
+    const existing = await c.memberships.findOne({ leagueId: league._id, userId: req.user!._id });
+    if (existing) {
+      res.json({ ok: true, league, membership: existing, message: "Already a member." });
+      return;
+    }
+    const count = await c.memberships.countDocuments({ leagueId: league._id, role: { $in: ["admin", "manager"] } });
+    const role = count >= league.settings.maxManagers ? "spectator" : "manager";
+
+    const membership: MembershipDoc = {
+      _id: nanoid(12),
+      leagueId: league._id,
+      userId: req.user!._id,
+      role,
+      teamName: sanitizeText(parsed.data.teamName ?? `${req.user!.name}'s XI`),
+      teamColor: parsed.data.teamColor ?? TEAM_COLORS[count % TEAM_COLORS.length],
+      budgetRemaining: league.settings.budget,
+      squadCount: 0,
+      ready: false,
+      main11PlayerIds: [],
+      main11LockedAt: null,
+      joinedAt: new Date(),
+    };
+    await c.memberships.insertOne(membership);
+    await logAudit({ leagueId: league._id, actorId: req.user!._id, action: "league.member_joined", details: { role } });
+    emitToLeague(league._id, "member:update", { userId: req.user!._id, teamName: membership.teamName });
+
+    res.json({ ok: true, league, membership });
+  });
+
+  router.get("/leagues/:id", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const leagueId = req.params.id;
+    const [league, members, users, playerCount] = await Promise.all([
+      c.leagues.findOne({ _id: leagueId }),
+      c.memberships.find({ leagueId }).toArray(),
+      c.users.find({}).toArray(),
+      c.players.countDocuments({ leagueId, active: true }),
+    ]);
+    if (!league) {
+      res.status(404).json({ ok: false, message: "League not found." });
+      return;
+    }
+    const userMap = new Map(users.map((u) => [u._id, u]));
+    res.json({
+      ok: true,
+      league,
+      myMembership: req.membership,
+      playerCount,
+      members: members.map((m) => ({
+        userId: m.userId,
+        name: userMap.get(m.userId)?.name ?? "Manager",
+        avatarEmoji: userMap.get(m.userId)?.avatarEmoji ?? "🏏",
+        avatarColor: userMap.get(m.userId)?.avatarColor ?? "#38BDF8",
+        teamName: m.teamName,
+        teamColor: m.teamColor,
+        role: m.role,
+        ready: m.ready,
+        budgetRemaining: m.budgetRemaining,
+        squadCount: m.squadCount,
+        main11LockedAt: m.main11LockedAt,
+      })),
+    });
+  });
+
+  router.patch("/leagues/:id", requireAdmin(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const leagueId = req.params.id;
+    const league = await c.leagues.findOne({ _id: leagueId });
+    if (!league) {
+      res.status(404).json({ ok: false, message: "League not found." });
+      return;
+    }
+    const settingsParsed = leagueSettingsSchema.partial().safeParse(req.body.settings ?? {});
+    if (!settingsParsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid settings." });
+      return;
+    }
+    const nextSettings = { ...league.settings, ...settingsParsed.data };
+    const nextName = req.body.name ? sanitizeText(String(req.body.name)) : league.name;
+
+    await c.leagues.updateOne(
+      { _id: leagueId },
+      { $set: { name: nextName, settings: nextSettings, updatedAt: new Date() }, $inc: { version: 1 } }
+    );
+    if (["SETUP", "LOBBY"].includes(league.status) && settingsParsed.data.budget !== undefined) {
+      await c.memberships.updateMany({ leagueId }, { $set: { budgetRemaining: nextSettings.budget } });
+    }
+    await logAudit({ leagueId, actorId: req.user!._id, action: "league.settings_updated", details: settingsParsed.data });
+    emitToLeague(leagueId, "auction:state", await auctionService.getSnapshot(leagueId));
+    res.json({ ok: true, settings: nextSettings });
+  });
+
+  router.post("/leagues/:id/ready", requireMember(), async (req: AuthedRequest, res) => {
+    const ready = Boolean(req.body?.ready);
+    await cols().memberships.updateOne(
+      { leagueId: req.params.id, userId: req.user!._id },
+      { $set: { ready } }
+    );
+    emitToLeague(req.params.id, "member:update", { userId: req.user!._id, ready });
+    res.json({ ok: true, ready });
+  });
+
+  router.post("/leagues/:id/invite/rotate", requireAdmin(), async (req: AuthedRequest, res) => {
+    const code = generateCode();
+    await cols().leagues.updateOne({ _id: req.params.id }, { $set: { code, updatedAt: new Date() } });
+    await logAudit({ leagueId: req.params.id, actorId: req.user!._id, action: "league.invite_rotated" });
+    res.json({ ok: true, code });
+  });
+
+  router.post("/leagues/:id/transfer-admin", requireAdmin(), async (req: AuthedRequest, res) => {
+    const targetUserId = String(req.body?.targetUserId ?? "");
+    const c = cols();
+    const target = await c.memberships.findOne({ leagueId: req.params.id, userId: targetUserId });
+    if (!target) {
+      res.status(404).json({ ok: false, message: "Member not found." });
+      return;
+    }
+    await c.memberships.updateOne({ _id: req.membership!._id }, { $set: { role: "manager" } });
+    await c.memberships.updateOne({ _id: target._id }, { $set: { role: "admin" } });
+    await c.leagues.updateOne({ _id: req.params.id }, { $set: { ownerId: targetUserId } });
+    await logAudit({ leagueId: req.params.id, actorId: req.user!._id, action: "league.admin_transferred", targetId: targetUserId });
+    res.json({ ok: true });
+  });
+
+  router.post("/leagues/:id/start-season", requireAdmin(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const leagueId = req.params.id;
+    const members = await c.memberships.find({ leagueId }).toArray();
+    const sqs = await c.squadPlayers.find({ leagueId }).toArray();
+    // Auto-select top 11 highest priced players for any manager who hasn't locked Main 11
+    for (const m of members) {
+      if (m.role === "spectator" || m.main11LockedAt) continue;
+      const owned = sqs.filter((s) => s.userId === m.userId).sort((a, b) => b.price - a.price);
+      const autoIds = owned.slice(0, 11).map((s) => s.playerId);
+      await c.memberships.updateOne(
+        { _id: m._id },
+        { $set: { main11PlayerIds: autoIds, main11LockedAt: new Date() } }
+      );
+    }
+    await c.leagues.updateOne(
+      { _id: leagueId },
+      { $set: { status: "SEASON", updatedAt: new Date() }, $inc: { version: 1 } }
+    );
+    clearStandingsCache(leagueId);
+    await logAudit({ leagueId, actorId: req.user!._id, action: "league.season_started" });
+    res.json({ ok: true, message: "Season started! Unlocked Main 11s were auto-locked." });
+  });
+
+  // --- PLAYERS ---
+  router.get("/leagues/:id/players", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const filter: Record<string, unknown> = { leagueId: req.params.id, active: true };
+    if (req.query.franchise && req.query.franchise !== "ALL") filter.franchise = String(req.query.franchise);
+    if (req.query.role && req.query.role !== "ALL") filter.role = String(req.query.role);
+    if (req.query.mappingStatus && req.query.mappingStatus !== "ALL") {
+      filter.mappingStatus = String(req.query.mappingStatus);
+    }
+    let players = await c.players.find(filter).sort({ franchise: 1, basePrice: -1, name: 1 }).toArray();
+    if (req.query.q) {
+      const q = String(req.query.q).toLowerCase();
+      players = players.filter((p) => p.name.toLowerCase().includes(q) || p.franchise.toLowerCase().includes(q));
+    }
+    res.json({ ok: true, players });
+  });
+
+  router.post("/leagues/:id/players", requireAdmin(), async (req: AuthedRequest, res) => {
+    const parsed = playerInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid player data." });
+      return;
+    }
+    const league = await cols().leagues.findOne({ _id: req.params.id });
+    const player: PlayerDoc = {
+      _id: nanoid(12),
+      leagueId: req.params.id,
+      name: sanitizeText(parsed.data.name),
+      franchise: normalizeFranchise(parsed.data.franchise),
+      role: parsed.data.role,
+      nationality: parsed.data.nationality,
+      basePrice: parsed.data.basePrice ?? league?.settings.defaultBasePrice ?? 0.2,
+      cricsheetId: parsed.data.cricsheetId ?? null,
+      mappingStatus: parsed.data.cricsheetId ? "mapped" : "unmatched",
+      active: true,
+      createdAt: new Date(),
+    };
+    await cols().players.insertOne(player);
+    await logAudit({ leagueId: req.params.id, actorId: req.user!._id, action: "player.added", targetId: player._id, details: { name: player.name } });
+    res.status(201).json({ ok: true, player });
+  });
+
+  router.post("/leagues/:id/players/import", requireAdmin(), async (req: AuthedRequest, res) => {
+    const csvText = String(req.body?.csv ?? "");
+    const dryRun = Boolean(req.body?.dryRun);
+    if (!csvText.trim()) {
+      res.status(400).json({ ok: false, message: "Paste or upload CSV text." });
+      return;
+    }
+    const league = await cols().leagues.findOne({ _id: req.params.id });
+    const defaultBase = league?.settings.defaultBasePrice ?? 0.2;
+
+    try {
+      const records = parseCsv(csvText, { columns: true, skip_empty_lines: true, trim: true }) as Record<string, string>[];
+      const valid: PlayerDoc[] = [];
+      const errors: string[] = [];
+
+      records.forEach((row, idx) => {
+        const name = row.name ?? row.Name ?? "";
+        const franchise = row.franchise ?? row.Franchise ?? row.team ?? row.Team ?? "";
+        const roleRaw = (row.role ?? row.Role ?? "Batter").trim();
+        const roleMap: Record<string, PlayerDoc["role"]> = {
+          batter: "Batter",
+          batsman: "Batter",
+          bowler: "Bowler",
+          "all-rounder": "All-rounder",
+          allrounder: "All-rounder",
+          wicketkeeper: "Wicketkeeper",
+          wk: "Wicketkeeper",
+        };
+        const role = roleMap[roleRaw.toLowerCase()];
+        if (!name || !franchise || !role) {
+          errors.push(`Row ${idx + 2}: invalid name, franchise, or role (${roleRaw}).`);
+          return;
+        }
+        const bpRaw = row.basePrice ?? row.base_price ?? row.BasePrice;
+        const bp = bpRaw ? Number(bpRaw) : defaultBase;
+        const cricId = (row.cricsheetId ?? row.cricsheet_id ?? "").trim() || null;
+
+        valid.push({
+          _id: nanoid(12),
+          leagueId: req.params.id,
+          name: sanitizeText(name),
+          franchise: normalizeFranchise(franchise),
+          role,
+          nationality: row.nationality ?? row.Nationality ?? undefined,
+          basePrice: Number.isFinite(bp) && bp > 0 ? bp : defaultBase,
+          cricsheetId: cricId,
+          mappingStatus: cricId ? "mapped" : "unmatched",
+          active: true,
+          createdAt: new Date(),
+        });
+      });
+
+      if (!dryRun && valid.length > 0) {
+        await cols().players.insertMany(valid);
+        await autoMapUnmappedPlayers();
+        await logAudit({
+          leagueId: req.params.id,
+          actorId: req.user!._id,
+          action: "player.csv_import",
+          details: { imported: valid.length, errors: errors.length },
+        });
+      }
+
+      res.json({ ok: true, dryRun, count: valid.length, errors, preview: valid.slice(0, 15) });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, message: `CSV parse error: ${(err as Error).message}` });
+    }
+  });
+
+  router.delete("/leagues/:id/players/:playerId", requireAdmin(), async (req: AuthedRequest, res) => {
+    await cols().players.updateOne(
+      { _id: req.params.playerId, leagueId: req.params.id },
+      { $set: { active: false } }
+    );
+    await logAudit({ leagueId: req.params.id, actorId: req.user!._id, action: "player.removed", targetId: req.params.playerId });
+    res.json({ ok: true });
+  });
+
+  router.patch("/leagues/:id/players/:playerId/map", requireAdmin(), async (req: AuthedRequest, res) => {
+    const cricsheetId = String(req.body?.cricsheetId ?? "").trim();
+    if (!cricsheetId) {
+      res.status(400).json({ ok: false, message: "cricsheetId required." });
+      return;
+    }
+    await cols().players.updateOne(
+      { _id: req.params.playerId, leagueId: req.params.id },
+      { $set: { cricsheetId, mappingStatus: "mapped" } }
+    );
+    clearStandingsCache(req.params.id);
+    await logAudit({
+      leagueId: req.params.id,
+      actorId: req.user!._id,
+      action: "player.mapped",
+      targetId: req.params.playerId,
+      details: { cricsheetId },
+    });
+    res.json({ ok: true });
+  });
+
+  // Search known cricsheet players from stats for mapping queue dropdown
+  router.get("/leagues/:id/mapping-candidates", requireAdmin(), async (req: AuthedRequest, res) => {
+    const q = normalizePlayerName(String(req.query.q ?? ""));
+    const agg = await cols()
+      .playerMatchStats.aggregate<{ _id: string; name: string; team: string }>([
+        { $group: { _id: "$cricsheetPlayerId", name: { $first: "$name" }, team: { $first: "$team" } } },
+        { $limit: 500 },
+      ])
+      .toArray();
+    const filtered = q ? agg.filter((r) => normalizePlayerName(r.name).includes(q)).slice(0, 20) : agg.slice(0, 20);
+    res.json({ ok: true, candidates: filtered });
+  });
+
+  // --- AUCTION ---
+  router.get("/leagues/:id/auction/snapshot", requireMember(), async (req: AuthedRequest, res) => {
+    try {
+      const snapshot = await auctionService.getSnapshot(req.params.id, req.user!._id);
+      res.json({ ok: true, snapshot });
+    } catch (err: unknown) {
+      res.status(404).json({ ok: false, message: (err as Error).message });
+    }
+  });
+
+  router.post("/leagues/:id/auction/start", requireAdmin(), async (req: AuthedRequest, res) => {
+    const ack = await auctionService.startRound(req.params.id, req.user!._id);
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  router.post("/leagues/:id/auction/bid", requireMember(), async (req: AuthedRequest, res) => {
+    if (!checkRateLimit(`bid:${req.user!._id}`, 10, 2000)) {
+      res.status(429).json({ ok: false, code: "RATE_LIMIT", message: "Too many bids. Slow down." });
+      return;
+    }
+    const parsed = placeBidSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, code: "INVALID_AMOUNT", message: "Invalid bid payload." });
+      return;
+    }
+    const ack = await auctionService.placeBid({
+      leagueId: req.params.id,
+      userId: req.user!._id,
+      ...parsed.data,
+    });
+    res.status(ack.ok ? 200 : 409).json(ack);
+  });
+
+  router.post("/leagues/:id/auction/skip", requireMember(), async (req: AuthedRequest, res) => {
+    const parsed = castVoteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid vote." });
+      return;
+    }
+    const ack = await auctionService.proposeOrCastSkipVote(
+      req.params.id,
+      req.user!._id,
+      parsed.data.subjectId,
+      parsed.data.choice
+    );
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  router.post("/leagues/:id/auction/end-vote/open", requireMember(), async (req: AuthedRequest, res) => {
+    const ack = await auctionService.openEndVote(req.params.id, req.user!._id);
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  router.post("/leagues/:id/auction/end-vote/cast", requireMember(), async (req: AuthedRequest, res) => {
+    const choice = req.body?.choice === "no" ? "no" : "yes";
+    const ack = await auctionService.castEndVote(req.params.id, req.user!._id, choice);
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  router.post("/leagues/:id/auction/pause", requireAdmin(), async (req: AuthedRequest, res) => {
+    res.json(await auctionService.pause(req.params.id, req.user!._id));
+  });
+
+  router.post("/leagues/:id/auction/resume", requireAdmin(), async (req: AuthedRequest, res) => {
+    res.json(await auctionService.resume(req.params.id, req.user!._id));
+  });
+
+  router.post("/leagues/:id/auction/extend", requireAdmin(), async (req: AuthedRequest, res) => {
+    const sec = Math.min(30, Math.max(5, Number(req.body?.seconds ?? 10)));
+    res.json(await auctionService.extendTimer(req.params.id, req.user!._id, sec));
+  });
+
+  router.post("/leagues/:id/auction/undo", requireAdmin(), async (req: AuthedRequest, res) => {
+    const ack = await auctionService.undoLastSale(req.params.id, req.user!._id);
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  router.post("/leagues/:id/auction/end-round", requireAdmin(), async (req: AuthedRequest, res) => {
+    res.json(await auctionService.endRound(req.params.id, req.user!._id));
+  });
+
+  router.get("/leagues/:id/auction/unsold", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const leagueId = req.params.id;
+    const [unsoldLots, nominations, players] = await Promise.all([
+      c.lots.find({ leagueId, round: 1, status: { $in: ["UNSOLD", "SKIPPED"] } }).toArray(),
+      c.nominations.find({ leagueId }).toArray(),
+      c.players.find({ leagueId }).toArray(),
+    ]);
+    const pMap = new Map(players.map((p) => [p._id, p]));
+    const nomMap = new Map(nominations.map((n) => [n.playerId, n]));
+    res.json({
+      ok: true,
+      unsold: unsoldLots.map((l) => ({
+        lotId: l._id,
+        status: l.status,
+        player: pMap.get(l.playerId) ?? null,
+        nominated: nomMap.has(l.playerId),
+        nominatedBy: nomMap.get(l.playerId)?.nominatedBy ?? null,
+      })),
+      myNominationCount: nominations.filter((n) => n.nominatedBy === req.user!._id).length,
+      queueCount: nominations.length,
+    });
+  });
+
+  router.post("/leagues/:id/auction/nominate", requireMember(), async (req: AuthedRequest, res) => {
+    const parsed = nominateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid playerId." });
+      return;
+    }
+    const ack = await auctionService.nominate(req.params.id, req.user!._id, parsed.data.playerId);
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  router.delete("/leagues/:id/auction/nominate/:playerId", requireMember(), async (req: AuthedRequest, res) => {
+    res.json(await auctionService.unnominate(req.params.id, req.user!._id, req.params.playerId));
+  });
+
+  router.post("/leagues/:id/auction/start-round2", requireAdmin(), async (req: AuthedRequest, res) => {
+    const ack = await auctionService.startRound2(req.params.id, req.user!._id);
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  // --- SQUADS & MAIN 11 ---
+  async function loadTeamSquad(leagueId: string, targetUserId: string, viewerUserId: string) {
+    const c = cols();
+    const [league, member, user, standings] = await Promise.all([
+      c.leagues.findOne({ _id: leagueId }),
+      c.memberships.findOne({ leagueId, userId: targetUserId }),
+      c.users.findOne({ _id: targetUserId }),
+      getLeagueStandings(leagueId),
+    ]);
+    if (!league || !member) return null;
+
+    const isOwner = targetUserId === viewerUserId;
+    const hideMain11 =
+      !isOwner &&
+      league.settings.hideMain11UntilLock &&
+      !member.main11LockedAt &&
+      !["SEASON", "COMPLETE"].includes(league.status);
+
+    const ownedPlayers = standings.players
+      .filter((p) => p.ownerId === targetUserId)
+      .map((p) => ({
+        ...p,
+        isMain11: hideMain11 ? false : p.isMain11,
+      }));
+
+    return {
+      leagueStatus: league.status,
+      hideMain11,
+      settings: {
+        minSquad: league.settings.minSquad,
+        maxSquad: league.settings.maxSquad,
+        requireWkInMain11: league.settings.requireWkInMain11,
+        minBowlersInMain11: league.settings.minBowlersInMain11,
+      },
+      team: {
+        userId: member.userId,
+        managerName: user?.name ?? "Manager",
+        teamName: member.teamName,
+        teamColor: member.teamColor,
+        budgetRemaining: member.budgetRemaining,
+        squadCount: member.squadCount,
+        main11PlayerIds: hideMain11 ? [] : member.main11PlayerIds,
+        main11LockedAt: member.main11LockedAt,
+      },
+      players: ownedPlayers,
+    };
+  }
+
+  router.get("/leagues/:id/squad", requireMember(), async (req: AuthedRequest, res) => {
+    const data = await loadTeamSquad(req.params.id, req.user!._id, req.user!._id);
+    if (!data) {
+      res.status(404).json({ ok: false, message: "Squad not found." });
+      return;
+    }
+    res.json({ ok: true, ...data });
+  });
+
+  router.get("/leagues/:id/teams/:userId", requireMember(), async (req: AuthedRequest, res) => {
+    const data = await loadTeamSquad(req.params.id, req.params.userId, req.user!._id);
+    if (!data) {
+      res.status(404).json({ ok: false, message: "Team not found." });
+      return;
+    }
+    res.json({ ok: true, ...data });
+  });
+
+  router.put("/leagues/:id/squad/main11", requireMember(), async (req: AuthedRequest, res) => {
+    const parsed = main11Schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid Main 11 list." });
+      return;
+    }
+    const c = cols();
+    const member = req.membership!;
+    if (member.main11LockedAt) {
+      res.status(400).json({ ok: false, message: "Main 11 is already locked and cannot be edited." });
+      return;
+    }
+    const uniqueIds = [...new Set(parsed.data.playerIds)];
+    const owned = await c.squadPlayers.find({ leagueId: req.params.id, userId: req.user!._id }).toArray();
+    const ownedSet = new Set(owned.map((s) => s.playerId));
+    if (uniqueIds.some((pid) => !ownedSet.has(pid))) {
+      res.status(400).json({ ok: false, message: "You can only select players from your own squad." });
+      return;
+    }
+    await c.memberships.updateOne({ _id: member._id }, { $set: { main11PlayerIds: uniqueIds } });
+    clearStandingsCache(req.params.id);
+    res.json({ ok: true, main11PlayerIds: uniqueIds });
+  });
+
+  router.post("/leagues/:id/squad/main11/lock", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const member = req.membership!;
+    if (member.main11LockedAt) {
+      res.status(400).json({ ok: false, message: "Main 11 is already locked." });
+      return;
+    }
+    const league = await c.leagues.findOne({ _id: req.params.id });
+    if (!league) {
+      res.status(404).json({ ok: false, message: "League not found." });
+      return;
+    }
+    if (member.main11PlayerIds.length !== 11) {
+      res.status(400).json({ ok: false, message: "Select exactly 11 players before locking." });
+      return;
+    }
+    const selectedPlayers = await c.players.find({ _id: { $in: member.main11PlayerIds } }).toArray();
+    if (league.settings.requireWkInMain11 && !selectedPlayers.some((p) => p.role === "Wicketkeeper")) {
+      res.status(400).json({ ok: false, message: "Select at least 1 Wicketkeeper." });
+      return;
+    }
+    const bowlerCount = selectedPlayers.filter((p) => p.role === "Bowler").length;
+    if (bowlerCount < league.settings.minBowlersInMain11) {
+      res.status(400).json({ ok: false, message: `Select at least ${league.settings.minBowlersInMain11} Bowlers.` });
+      return;
+    }
+
+    const lockedAt = new Date();
+    await c.memberships.updateOne({ _id: member._id }, { $set: { main11LockedAt: lockedAt } });
+    clearStandingsCache(req.params.id);
+    await logAudit({ leagueId: req.params.id, actorId: req.user!._id, action: "squad.main11_locked" });
+    res.json({ ok: true, lockedAt: lockedAt.toISOString() });
+  });
+
+  // --- SCORING RULES ---
+  router.get("/leagues/:id/rules", requireMember(), async (req: AuthedRequest, res) => {
+    const history = await cols().scoringRules.find({ leagueId: req.params.id }).sort({ version: -1 }).toArray();
+    const current = history[0] ?? { version: 1, rules: DEFAULT_SCORING_RULES, preset: "balanced" };
+    res.json({
+      ok: true,
+      current,
+      history,
+      presets: {
+        balanced: getPresetRules("balanced"),
+        batter: getPresetRules("batter"),
+        bowler: getPresetRules("bowler"),
+      },
+    });
+  });
+
+  router.post("/leagues/:id/rules/preview", requireMember(), async (req: AuthedRequest, res) => {
+    const parsed = updateRulesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid rule set." });
+      return;
+    }
+    const [before, after] = await Promise.all([
+      getLeagueStandings(req.params.id),
+      getLeagueStandings(req.params.id, parsed.data.rules as typeof DEFAULT_SCORING_RULES),
+    ]);
+    res.json({
+      ok: true,
+      before: before.standings.map((t) => ({ userId: t.userId, teamName: t.teamName, rank: t.rank, totalPoints: t.totalPoints })),
+      after: after.standings.map((t) => ({ userId: t.userId, teamName: t.teamName, rank: t.rank, totalPoints: t.totalPoints })),
+    });
+  });
+
+  router.put("/leagues/:id/rules", requireMember(), async (req: AuthedRequest, res) => {
+    const parsed = updateRulesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid rule set." });
+      return;
+    }
+    const c = cols();
+    const league = await c.leagues.findOne({ _id: req.params.id });
+    if (!league) {
+      res.status(404).json({ ok: false, message: "League not found." });
+      return;
+    }
+    if (league.settings.freezeRulesAtSeasonStart && ["SEASON", "COMPLETE"].includes(league.status)) {
+      res.status(400).json({ ok: false, code: "FROZEN", message: "Rules are frozen because the season has started." });
+      return;
+    }
+
+    if (league.settings.rulePermissionMode === "majority") {
+      const ack = await createRuleProposal({
+        leagueId: req.params.id,
+        userId: req.user!._id,
+        userName: req.user!.name,
+        rules: parsed.data.rules as typeof DEFAULT_SCORING_RULES,
+        preset: parsed.data.preset,
+        note: parsed.data.note,
+      });
+      if (ack.ok && ack.code === "PASSED") {
+        emitToLeague(req.params.id, "leaderboard:updated", { proposal: true });
+      }
+      res.status(ack.ok ? 200 : 400).json({ ...ack, mode: "majority", proposal: ack.data?.proposal });
+      return;
+    }
+
+    if (req.membership?.role !== "admin") {
+      res.status(403).json({ ok: false, code: "FORBIDDEN", message: "Admin access required to update rules directly." });
+      return;
+    }
+
+    const nextVersion = league.rulesVersion + 1;
+    const doc = {
+      _id: nanoid(12),
+      leagueId: req.params.id,
+      version: nextVersion,
+      rules: parsed.data.rules as typeof DEFAULT_SCORING_RULES,
+      preset: parsed.data.preset ?? "custom",
+      changedBy: req.user!._id,
+      note: parsed.data.note,
+      at: new Date(),
+    };
+    await c.scoringRules.insertOne(doc);
+    await c.leagues.updateOne(
+      { _id: req.params.id },
+      { $set: { rulesVersion: nextVersion, updatedAt: new Date() }, $inc: { version: 1 } }
+    );
+    clearStandingsCache(req.params.id);
+    await logAudit({ leagueId: req.params.id, actorId: req.user!._id, action: "rules.updated", details: { version: nextVersion, note: parsed.data.note } });
+    await notifyLeague(req.params.id, {
+      category: "rules",
+      title: `Scoring rules updated (v${nextVersion})`,
+      body: parsed.data.note || "Leaderboard has been recalculated instantly.",
+      link: `/leagues/${req.params.id}`,
+    });
+    emitToLeague(req.params.id, "leaderboard:updated", { rulesVersion: nextVersion });
+    res.json({ ok: true, mode: "admin", rulesVersion: nextVersion, rules: doc });
+  });
+
+  router.get("/leagues/:id/rules/proposals", requireMember(), async (req: AuthedRequest, res) => {
+    await expireStaleProposals(req.params.id);
+    const proposals = await cols()
+      .ruleProposals.find({ leagueId: req.params.id })
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .toArray();
+    const before = await getLeagueStandings(req.params.id);
+    const enriched = await Promise.all(
+      proposals.map(async (p) => {
+        const voteVals = Object.values(p.votes ?? {});
+        const yesCount = voteVals.filter((v) => v === "yes").length;
+        const noCount = voteVals.filter((v) => v === "no").length;
+        const needed = Math.floor(p.managerCount / 2) + 1;
+        let preview = null;
+        if (p.status === "OPEN") {
+          const after = await getLeagueStandings(req.params.id, p.rules);
+          preview = {
+            before: before.standings.map((t) => ({ userId: t.userId, teamName: t.teamName, rank: t.rank, totalPoints: t.totalPoints })),
+            after: after.standings.map((t) => ({ userId: t.userId, teamName: t.teamName, rank: t.rank, totalPoints: t.totalPoints })),
+          };
+        }
+        return {
+          ...p,
+          yesCount,
+          noCount,
+          needed,
+          myVote: p.votes?.[req.user!._id] ?? null,
+          preview,
+        };
+      })
+    );
+    res.json({ ok: true, proposals: enriched });
+  });
+
+  router.post("/leagues/:id/rules/proposals/:proposalId/vote", requireMember(), async (req: AuthedRequest, res) => {
+    const parsed = ruleVoteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid vote choice." });
+      return;
+    }
+    const ack = await castRuleVote({
+      leagueId: req.params.id,
+      proposalId: req.params.proposalId,
+      userId: req.user!._id,
+      choice: parsed.data.choice,
+      onApplied: (v) => emitToLeague(req.params.id, "leaderboard:updated", { rulesVersion: v }),
+    });
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  router.post("/leagues/:id/rules/proposals/:proposalId/withdraw", requireMember(), async (req: AuthedRequest, res) => {
+    const ack = await withdrawRuleProposal({
+      leagueId: req.params.id,
+      proposalId: req.params.proposalId,
+      userId: req.user!._id,
+      isAdmin: req.membership?.role === "admin",
+    });
+    res.status(ack.ok ? 200 : 400).json(ack);
+  });
+
+  // --- SEASON / STANDINGS / MATCHES / REGRET / H2H / CHARTS / RECAP ---
+  router.get("/leagues/:id/standings", requireMember(), async (req: AuthedRequest, res) => {
+    const data = await getLeagueStandings(req.params.id);
+    res.json({ ok: true, ...data });
+  });
+
+  router.get("/leagues/:id/regret", requireMember(), async (req: AuthedRequest, res) => {
+    const data = await getLeagueStandings(req.params.id);
+    const myFlops = data.players
+      .filter((p) => p.ownerId === req.user!._id)
+      .sort((a, b) => (b.price ?? 0) - (a.price ?? 0))
+      .slice(0, 10)
+      .sort((a, b) => a.pointsPerCr - b.pointsPerCr);
+    res.json({
+      ok: true,
+      unownedPlayers: data.unownedPlayers.slice(0, 30),
+      myFlops,
+      standings: data.standings,
+    });
+  });
+
+  router.get("/leagues/:id/h2h", requireMember(), async (req: AuthedRequest, res) => {
+    const teamA = String(req.query.teamA ?? "");
+    const teamB = String(req.query.teamB ?? "");
+    const data = await getLeagueStandings(req.params.id);
+    const a = data.standings.find((t) => t.userId === teamA) ?? data.standings[0] ?? null;
+    const b = data.standings.find((t) => t.userId === teamB) ?? data.standings[1] ?? null;
+    res.json({
+      ok: true,
+      teamA: a,
+      teamB: b,
+      teamAPlayers: a ? data.players.filter((p) => p.ownerId === a.userId).sort((x, y) => y.teamPoints - x.teamPoints) : [],
+      teamBPlayers: b ? data.players.filter((p) => p.ownerId === b.userId).sort((x, y) => y.teamPoints - x.teamPoints) : [],
+    });
+  });
+
+  router.get("/leagues/:id/matches", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const matches = await c.matches.find({}).sort({ date: -1, _id: -1 }).toArray();
+    const data = await getLeagueStandings(req.params.id);
+    const enriched = matches.map((m) => {
+      const topScorers = data.players
+        .map((p) => {
+          const pm = p.perMatch.find((x) => x.matchId === m._id);
+          return pm ? { playerId: p.playerId, name: p.name, franchise: p.franchise, ownerTeamName: p.ownerTeamName, points: pm.basePoints } : null;
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .sort((a, b) => b.points - a.points)
+        .slice(0, 3);
+      return { ...m, topScorers };
+    });
+    res.json({ ok: true, matches: enriched, lastIngestedAt: data.lastIngestedAt });
+  });
+
+  router.get("/leagues/:id/matches/:matchId", requireMember(), async (req: AuthedRequest, res) => {
+    const c = cols();
+    const match = await c.matches.findOne({ _id: req.params.matchId });
+    if (!match) {
+      res.status(404).json({ ok: false, message: "Match not found." });
+      return;
+    }
+    const [stats, comments, data] = await Promise.all([
+      c.playerMatchStats.find({ matchId: match._id, isSuperOver: { $ne: true } }).toArray(),
+      c.comments.find({ leagueId: req.params.id, matchId: match._id }).sort({ at: 1 }).toArray(),
+      getLeagueStandings(req.params.id),
+    ]);
+    const playerByCric = new Map(data.players.filter((p) => p.cricsheetId).map((p) => [p.cricsheetId!, p]));
+    const rows = stats.map((st) => {
+      const lp = playerByCric.get(st.cricsheetPlayerId);
+      const pm = lp?.perMatch.find((x) => x.matchId === match._id);
+      return {
+        ...st,
+        leaguePlayerId: lp?.playerId ?? null,
+        ownerTeamName: lp?.ownerTeamName ?? "Unowned",
+        basePoints: pm?.basePoints ?? 0,
+      };
+    }).sort((a, b) => b.basePoints - a.basePoints);
+    res.json({ ok: true, match, rows, comments });
+  });
+
+  router.post("/leagues/:id/matches/:matchId/comments", requireMember(), async (req: AuthedRequest, res) => {
+    const parsed = commentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Comment cannot be empty." });
+      return;
+    }
+    const doc = {
+      _id: nanoid(12),
+      leagueId: req.params.id,
+      matchId: req.params.matchId,
+      userId: req.user!._id,
+      userName: req.user!.name,
+      text: sanitizeText(parsed.data.text),
+      at: new Date(),
+    };
+    await cols().comments.insertOne(doc);
+    res.status(201).json({ ok: true, comment: doc });
+  });
+
+  router.get("/leagues/:id/players/:playerId", requireMember(), async (req: AuthedRequest, res) => {
+    const data = await getLeagueStandings(req.params.id);
+    const player = data.players.find((p) => p.playerId === req.params.playerId);
+    if (!player) {
+      res.status(404).json({ ok: false, message: "Player not found." });
+      return;
+    }
+    const rawStats = player.cricsheetId
+      ? await cols().playerMatchStats.find({ cricsheetPlayerId: player.cricsheetId, isSuperOver: { $ne: true } }).toArray()
+      : [];
+    res.json({ ok: true, player, rawStats });
+  });
+
+  router.get("/leagues/:id/recap", requireMember(), async (req: AuthedRequest, res) => {
+    const data = await getLeagueStandings(req.params.id);
+    const champion = data.standings[0] ?? null;
+    const mvp = [...data.players].sort((a, b) => b.basePoints - a.basePoints)[0] ?? null;
+    const owned = data.players.filter((p) => p.ownerId !== null && (p.price ?? 0) > 0);
+    const bestBargain = [...owned].sort((a, b) => b.pointsPerCr - a.pointsPerCr)[0] ?? null;
+    const biggestFlop = [...owned].sort((a, b) => (b.price ?? 0) - (a.price ?? 0)).slice(0, 8).sort((a, b) => a.pointsPerCr - b.pointsPerCr)[0] ?? null;
+    const biggestSpender = [...data.standings].sort((a, b) => b.budgetSpent - a.budgetSpent)[0] ?? null;
+    res.json({
+      ok: true,
+      champion,
+      mvp,
+      bestBargain,
+      biggestFlop,
+      biggestSpender,
+      topRegret: data.unownedPlayers.slice(0, 5),
+    });
+  });
+
+  // --- ADMIN: INGESTION, OVERRIDES, AUDIT, EXPORT ---
+  router.get("/leagues/:id/audit", requireMember(), async (req: AuthedRequest, res) => {
+    const logs = await cols().auditLogs.find({ leagueId: req.params.id }).sort({ at: -1 }).limit(100).toArray();
+    res.json({ ok: true, logs });
+  });
+
+  router.get("/leagues/:id/export", requireMember(), async (req: AuthedRequest, res) => {
+    const format = req.query.format === "csv" ? "csv" : "json";
+    const data = await getLeagueStandings(req.params.id);
+    if (format === "csv") {
+      const header = "rank,team,points,spent,remaining,squad_count,wickets,runs\n";
+      const rows = data.standings
+        .map((t) => `${t.rank},"${t.teamName.replace(/"/g, '""')}",${t.totalPoints},${t.budgetSpent},${t.budgetRemaining},${t.squadCount},${t.totalWickets},${t.totalRuns}`)
+        .join("\n");
+      res.setHeader("Content-Type", "text/csv");
+      res.setHeader("Content-Disposition", `attachment; filename="league-${req.params.id}.csv"`);
+      res.send(header + rows);
+      return;
+    }
+    res.json({ ok: true, exportedAt: new Date().toISOString(), standings: data.standings, players: data.players });
+  });
+
+  router.post("/leagues/:id/overrides", requireAdmin(), async (req: AuthedRequest, res) => {
+    const parsed = statOverrideSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, message: "Invalid override payload." });
+      return;
+    }
+    const c = cols();
+    const resUpdate = await c.playerMatchStats.updateOne(
+      {
+        matchId: parsed.data.matchId,
+        cricsheetPlayerId: parsed.data.cricsheetPlayerId,
+        isSuperOver: { $ne: true },
+      },
+      {
+        $set: {
+          overrides: parsed.data.patch,
+          overriddenBy: req.user!._id,
+          overriddenAt: new Date(),
+        },
+      }
+    );
+    if (resUpdate.matchedCount === 0) {
+      res.status(404).json({ ok: false, message: "Player stat record not found for that match." });
+      return;
+    }
+    clearStandingsCache(req.params.id);
+    await logAudit({
+      leagueId: req.params.id,
+      actorId: req.user!._id,
+      action: "stats.override",
+      targetId: `${parsed.data.matchId}:${parsed.data.cricsheetPlayerId}`,
+      details: { patch: parsed.data.patch, reason: parsed.data.reason },
+    });
+    emitToLeague(req.params.id, "leaderboard:updated", { override: true });
+    res.json({ ok: true, message: "Stat override applied and leaderboard recalculated." });
+  });
+
+  // In-app ingestion sync (any league admin, rate-limited 2 min gap)
+  router.post("/admin/ingest", requireSession, async (req: AuthedRequest, res) => {
+    const isAnyAdmin = await cols().memberships.findOne({ userId: req.user!._id, role: "admin" });
+    if (!isAnyAdmin) {
+      res.status(403).json({ ok: false, message: "Only league admins can trigger Cricsheet sync." });
+      return;
+    }
+    const recent = await cols().ingestionRuns.find({ startedAt: { $gt: new Date(Date.now() - 2 * 60 * 1000) } }).limit(1).next();
+    if (recent && recent.status !== "failed") {
+      res.status(429).json({ ok: false, message: "Sync ran less than 2 minutes ago. Wait a bit before retrying." });
+      return;
+    }
+    // Kick off async so request responds quickly
+    const runPromise = runIngestion({
+      trigger: "admin",
+      triggeredBy: req.user!._id,
+      force: Boolean(req.body?.force),
+      onComplete: () => {
+        cols()
+          .leagues.find({ status: { $in: ["SEASON", "AUCTION_CLOSED"] } })
+          .toArray()
+          .then((ls) => {
+            ls.forEach((l) => emitToLeague(l._id, "leaderboard:updated", { source: "ingest" }));
+          })
+          .catch(() => {});
+      },
+    });
+    const run = await runPromise;
+    res.json({ ok: true, run });
+  });
+
+  router.get("/admin/ingest/runs", requireSession, async (_req, res) => {
+    const runs = await cols().ingestionRuns.find({}).sort({ startedAt: -1 }).limit(20).toArray();
+    res.json({ ok: true, runs });
+  });
+
+  router.get("/admin/ingest/:runId", requireSession, async (req: AuthedRequest, res) => {
+    const run = await cols().ingestionRuns.findOne({ _id: req.params.runId });
+    if (!run) {
+      res.status(404).json({ ok: false, message: "Run not found." });
+      return;
+    }
+    res.json({ ok: true, run });
+  });
+
+  // External Cron endpoint
+  router.post("/cron/ingest", async (req, res) => {
+    const secret = process.env.CRON_SECRET;
+    const auth = req.headers.authorization ?? "";
+    if (!secret || auth !== `Bearer ${secret}`) {
+      res.status(401).json({ ok: false, message: "Unauthorized cron trigger." });
+      return;
+    }
+    const run = await runIngestion({ trigger: "cron" });
+    res.json({ ok: true, run });
+  });
+
+  // --- NOTIFICATIONS ---
+  router.get("/notifications", requireSession, async (req: AuthedRequest, res) => {
+    const c = cols();
+    const [items, prefs] = await Promise.all([
+      c.notifications.find({ userId: req.user!._id }).sort({ at: -1 }).limit(50).toArray(),
+      c.notificationPrefs.findOne({ _id: req.user!._id }),
+    ]);
+    res.json({
+      ok: true,
+      items,
+      prefs: prefs ?? {
+        _id: req.user!._id,
+        auction: true,
+        season: true,
+        rules: true,
+        system: true,
+        dailyDigestTime: "21:00",
+      },
+      vapidPublicKey: process.env.VAPID_PUBLIC_KEY ?? null,
+    });
+  });
+
+  router.post("/notifications/read", requireSession, async (req: AuthedRequest, res) => {
+    const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : null;
+    if (ids && ids.length > 0) {
+      await cols().notifications.updateMany({ userId: req.user!._id, _id: { $in: ids } }, { $set: { read: true } });
+    } else {
+      await cols().notifications.updateMany({ userId: req.user!._id }, { $set: { read: true } });
+    }
+    res.json({ ok: true });
+  });
+
+  router.put("/notifications/prefs", requireSession, async (req: AuthedRequest, res) => {
+    await cols().notificationPrefs.updateOne(
+      { _id: req.user!._id },
+      {
+        $set: {
+          auction: req.body?.auction !== false,
+          season: req.body?.season !== false,
+          rules: req.body?.rules !== false,
+          system: req.body?.system !== false,
+          dailyDigestTime: String(req.body?.dailyDigestTime ?? "21:00"),
+        },
+      },
+      { upsert: true }
+    );
+    res.json({ ok: true });
+  });
+
+  router.post("/notifications/push", requireSession, async (req: AuthedRequest, res) => {
+    const sub = req.body;
+    if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
+      res.status(400).json({ ok: false, message: "Invalid push subscription." });
+      return;
+    }
+    await cols().pushSubscriptions.updateOne(
+      { endpoint: String(sub.endpoint) },
+      {
+        $set: {
+          userId: req.user!._id,
+          endpoint: String(sub.endpoint),
+          keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) },
+          createdAt: new Date(),
+        },
+        $setOnInsert: { _id: nanoid(12) },
+      },
+      { upsert: true }
+    );
+    res.json({ ok: true });
+  });
+
+  return router;
+}

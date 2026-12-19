@@ -1,0 +1,69 @@
+# Dugout League
+
+Private, mobile-first IPL-style fantasy auction PWA built with **Next.js 15 (App Router)**, **Express + Socket.IO** single custom Node server, and **MongoDB Atlas** (zero Firebase/Supabase, zero paid services required).
+
+## Quick Start (Local)
+
+1. Copy `.env.example` to `.env` and fill in `MONGODB_URI` (MongoDB Atlas M0 free tier or local replica set) and `AUTH_SECRET`.
+2. Install dependencies:
+   ```bash
+   npm install
+   ```
+3. Run index migrations and seed the demo league (`DEMO26`):
+   ```bash
+   npm run migrate
+   npm run seed
+   ```
+4. Start the dev server (Next.js + REST API + Socket.IO on one origin):
+   ```bash
+   npm run dev
+   ```
+   Open `http://localhost:3000`. In dev mode without SMTP, magic sign-in links display right on `/auth` and log to the server console.
+
+## Key Scripts
+
+- `npm run dev` — Run custom server in dev mode (`tsx watch server.ts`)
+- `npm run build` — Build Next.js client + compile server TypeScript (`dist/server.js`)
+- `npm start` — Run compiled production server
+- `npm test` — Run unit + MongoMemoryReplSet integration tests (`vitest`)
+- `npm run test:e2e` — Run Playwright E2E flow against an in-memory replica set (requires `npm i -D @playwright/test && npx playwright install chromium` once)
+- `npm run migrate` — Idempotently create all MongoDB indexes
+- `npm run seed` — Seed demo league `DEMO26` with sample players & matches
+- `npm run seed:dryrun` — Seed `DRY26` league with the real IPL 2026 squads extracted from Cricsheet
+- `npm run ingest` — Run Cricsheet incremental ingestion (`-- --history` for all seasons, `-- --force` to re-parse)
+- `npm run ingest -- --replay --season 2026 --until 5` — Chronologically replay IPL 2026 matches up to match number or `YYYY-MM-DD` date (optional `--archive <path>`)
+- `npm run replay:reset` — Wipe replayed matches/stats (refuses to run unless DB name contains `dryrun` or `test`)
+- `npm run simulate:auction` — Run 6-bot end-to-end auction verifying all invariants
+
+## WhatsApp Share Cards (`next/og`)
+
+Member-authenticated server-side PNG cards (1080×1080):
+- `/api/share/leaderboard/:leagueId`
+- `/api/share/team/:leagueId/:userId`
+- `/api/share/recap/:leagueId`
+
+All cards include `"Updated after the match"` and the last Cricsheet sync timestamp.
+
+## Cricsheet Ingestion (3 Triggers, Shared Mongo Lock)
+
+1. **GitHub Actions (recommended, free):** Add `MONGODB_URI` to your repository Secrets (`Settings -> Secrets and variables -> Actions`). The workflow at `.github/workflows/ingest.yml` runs every 3 hours and supports manual `workflow_dispatch`.
+2. **In-app Admin Sync button:** League admins can trigger sync from `/leagues/[id]/admin` (rate-limited to 1 run every 2 minutes).
+3. **External Cron endpoint:** `POST /api/cron/ingest` with header `Authorization: Bearer <CRON_SECRET>`.
+
+## Deploying (Free Tier)
+
+Deploy as a **long-running Node.js service** (Render, Railway, Fly.io, or small VPS) so Socket.IO and the auction timer stay alive:
+- Build command: `npm ci && npm run build`
+- Start command: `npm start`
+- Health check: `GET /api/healthz`
+
+## Runbook
+
+- **Stuck auction:** Server runs a 500ms sweeper for overdue lots. Admins can click **Pause -> Resume** or **End Round** inside `/leagues/[id]/auction`.
+- **Bad match stats:** Open `/leagues/[id]/admin` (or `POST /api/leagues/:id/overrides`) to apply an audit-logged stat override. Overrides automatically persist across future re-ingestions.
+- **Unmapped players:** Open `/leagues/[id]/pool`, locate players with status `unmatched` / `needs_review`, select the matching Cricsheet ID, and click **Assign**.
+
+## Documentation
+
+- `docs/ui-audit.md` — Full screen-by-screen audit against Stitch mockups and PRD
+- `docs/decisions.md` — Architecture and behaviour decisions
