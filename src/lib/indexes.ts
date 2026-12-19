@@ -23,6 +23,7 @@ export async function ensureIndexes(db: Db): Promise<void> {
     c.players.createIndex({ cricsheetId: 1 }),
 
     c.lots.createIndex({ leagueId: 1, round: 1, order: 1 }),
+    c.lots.createIndex({ leagueId: 1, status: 1 }),
     // Partial unique index: at most ONE LIVE lot per league
     c.lots.createIndex(
       { leagueId: 1 },
@@ -31,6 +32,7 @@ export async function ensureIndexes(db: Db): Promise<void> {
 
     c.bids.createIndex({ lotId: 1, clientBidId: 1 }, { unique: true }),
     c.bids.createIndex({ lotId: 1, at: -1 }),
+    c.bids.createIndex({ leagueId: 1, lotId: 1, at: -1 }),
 
     c.votes.createIndex({ type: 1, subjectId: 1, userId: 1 }, { unique: true }),
 
@@ -45,6 +47,7 @@ export async function ensureIndexes(db: Db): Promise<void> {
       { matchId: 1, cricsheetPlayerId: 1, isSuperOver: 1 },
       { unique: true }
     ),
+    c.playerMatchStats.createIndex({ matchId: 1, isSuperOver: 1 }),
     c.playerMatchStats.createIndex({ cricsheetPlayerId: 1 }),
 
     c.scoringRules.createIndex({ leagueId: 1, version: -1 }, { unique: true }),

@@ -1,4 +1,5 @@
 import { MongoClient, Db, ClientSession } from "mongodb";
+import { attachMongoCommandMonitoring } from "../server/perf";
 import type {
   AuditLogDoc,
   BidDoc,
@@ -35,10 +36,13 @@ export async function connectDb(uriOverride?: string): Promise<Db> {
     throw new Error("MONGODB_URI is not configured in environment");
   }
   const c = new MongoClient(uri, {
-    maxPoolSize: 20,
-    minPoolSize: 2,
+    maxPoolSize: Number(process.env.MONGO_MAX_POOL_SIZE ?? 25),
+    minPoolSize: Number(process.env.MONGO_MIN_POOL_SIZE ?? 5),
     serverSelectionTimeoutMS: 8000,
+    monitorCommands: true,
+    compressors: ["zlib"],
   });
+  attachMongoCommandMonitoring(c);
   await c.connect();
   client = c;
   dbInstance = c.db();

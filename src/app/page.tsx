@@ -20,7 +20,7 @@ export default function HomePage() {
             muted
             playsInline
             preload="auto"
-            poster="/images/hero-stadium.png"
+            poster="/images/hero-stadium.webp"
             aria-hidden="true"
             className="h-full w-full scale-105 object-cover opacity-45 blur-[4px]"
           >

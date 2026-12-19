@@ -1,44 +1,95 @@
 "use client";
 
-import { useEffect, useState, use } from "react";
+import { memo, useEffect, useRef, useState, use } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { Pause, Play, RotateCcw, SkipForward, Clock, Wifi, WifiOff, AlertTriangle, Square } from "lucide-react";
 import { LeagueNav } from "@/components/LeagueNav";
+import { AuctionCountdown } from "@/components/AuctionCountdown";
 import { useLeagueSocket } from "@/hooks/useLeagueSocket";
 import { apiFetch, franchiseBadgeColor, formatCr, roleImage } from "@/lib/api";
 import { getNextValidBid, getMaxSafeBid } from "@/lib/auctionMath";
+import type { AuctionSnapshot } from "@/lib/types";
+
+const DebugOverlay = dynamic(
+  () => import("@/components/DebugOverlay").then((m) => m.DebugOverlay),
+  { ssr: false }
+);
+
+const MemberList = memo(function MemberList({
+  members,
+  maxSquad,
+}: {
+  members: AuctionSnapshot["members"];
+  maxSquad: number;
+}) {
+  return (
+    <div className="space-y-2">
+      {members.map((m) => (
+        <div
+          key={m.userId}
+          className="flex items-center justify-between rounded-md bg-surface-low px-3 py-2.5 text-sm border border-outline-subtle"
+        >
+          <div className="flex items-center gap-2">
+            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: m.teamColor }} />
+            <div>
+              <div className="font-semibold leading-tight">{m.teamName}</div>
+              <div className="text-[11px] text-text-dim">
+                {m.squadCount}/{maxSquad} players
+                {m.isSpectator ? " · Full" : ""}
+              </div>
+            </div>
+          </div>
+          <span className="font-mono font-semibold text-secondary tabular-nums">
+            {formatCr(m.budgetRemaining)}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+});
+
+const BidHistoryList = memo(function BidHistoryList({
+  bids,
+}: {
+  bids: AuctionSnapshot["recentBids"];
+}) {
+  if (bids.length === 0) {
+    return <p className="text-sm text-text-dim">No bids on this player yet.</p>;
+  }
+  return (
+    <div className="space-y-1.5 max-h-52 overflow-y-auto">
+      {bids.map((b) => (
+        <div
+          key={b._id}
+          className="flex items-center justify-between rounded-md bg-surface-low px-3 py-2 text-sm"
+        >
+          <span className="font-semibold">{b.teamName}</span>
+          <span className="font-mono font-bold text-tertiary">{formatCr(b.amount)}</span>
+        </div>
+      ))}
+    </div>
+  );
+});
 
 export default function AuctionRoomPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const { snapshot, connected, clockOffsetMs, emitWithAck, refreshSnapshot } = useLeagueSocket(id);
   const [me, setMe] = useState<{ _id: string } | null>(null);
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null);
-  const [timeLeft, setTimeLeft] = useState<number>(0);
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
   const [bidding, setBidding] = useState(false);
+  const [optimisticAmount, setOptimisticAmount] = useState<number | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     apiFetch<{ ok: boolean; user: { _id: string } | null }>("/api/auth/me").then((r) => setMe(r.user));
   }, []);
 
-  useEffect(() => {
-    const endsAt = snapshot?.currentLot?.endsAt;
-    if (!endsAt || snapshot?.league.paused) {
-      return;
-    }
-    const target = new Date(endsAt).getTime();
-    const tick = () => {
-      const serverNow = Date.now() + clockOffsetMs;
-      setTimeLeft(Math.max(0, (target - serverNow) / 1000));
-    };
-    tick();
-    const timer = setInterval(tick, 100);
-    return () => clearInterval(timer);
-  }, [snapshot?.currentLot?.endsAt, snapshot?.league.paused, clockOffsetMs]);
-
   function showToast(text: string, ok = true) {
     setToast({ text, ok });
-    setTimeout(() => setToast(null), 3500);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 3500);
   }
 
   const lot = snapshot?.currentLot ?? null;
@@ -68,12 +119,15 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
     !isHighestBidder &&
     !snapshot?.league.paused &&
     lot?.status === "LIVE" &&
-    nextBid <= maxSafe + 0.001 &&
-    timeLeft > 0;
+    nextBid <= maxSafe + 0.001;
 
   async function placeBid() {
-    if (!lot || bidding) return;
+    if (!lot || bidding || !canBid) return;
     setBidding(true);
+    setOptimisticAmount(nextBid);
+    if (typeof navigator !== "undefined" && "vibrate" in navigator) {
+      navigator.vibrate(25);
+    }
     const clientBidId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const ack = connected
       ? await emitWithAck("auction:bid", {
@@ -91,6 +145,7 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
             expectedCurrent: lot.currentBid,
           }),
         });
+    setOptimisticAmount(null);
     showToast(ack.message, ack.ok);
     if (!ack.ok) refreshSnapshot();
     setBidding(false);
@@ -124,8 +179,15 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
     refreshSnapshot();
   }
 
-  const urgent = timeLeft <= 5 && timeLeft > 0 && !snapshot?.league.paused;
   const highestTeam = snapshot?.members.find((m) => m.userId === lot?.currentBidderId)?.teamName ?? null;
+  const displayBid =
+    optimisticAmount !== null
+      ? optimisticAmount
+      : lot && player
+      ? lot.bidCount === 0
+        ? player.basePrice
+        : lot.currentBid
+      : 0;
 
   return (
     <div className="min-h-screen bg-bg pb-24 md:pb-10">
@@ -164,6 +226,14 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
             </button>
           )}
         </div>
+
+        {/* Recovery Warning Banner */}
+        {snapshot?.recoveryWarning && (
+          <div className="rounded-md border border-tertiary/50 bg-tertiary-container/40 px-4 py-3 text-sm text-yellow-200 flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{snapshot.recoveryWarning}</span>
+          </div>
+        )}
 
         {/* Toast */}
         {toast && (
@@ -229,6 +299,8 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
                         <img
                           src={roleImage(player.role)}
                           alt={player.name}
+                          width={112}
+                          height={112}
                           className="h-24 w-24 md:h-28 md:w-28 rounded-lg object-cover border border-outline-subtle"
                         />
                         <div>
@@ -248,29 +320,30 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
                         </div>
                       </div>
 
-                      {/* Countdown Timer */}
-                      <div
-                        className={`flex flex-col items-center justify-center rounded-lg border px-5 py-3 min-w-[100px] transition ${
-                          urgent
-                            ? "border-primary bg-primary/20 text-primary scale-105"
-                            : "border-outline-subtle bg-surface-low text-secondary"
-                        }`}
-                      >
-                        <span className="text-[10px] font-semibold uppercase tracking-widest text-text-dim">Timer</span>
-                        <span className="font-display text-5xl font-bold tabular-nums leading-none">
-                          {Math.ceil(timeLeft)}s
-                        </span>
-                      </div>
+                      {/* Isolated Countdown Timer */}
+                      <AuctionCountdown
+                        endsAt={lot.endsAt}
+                        paused={snapshot.league.paused}
+                        clockOffsetMs={clockOffsetMs}
+                      />
                     </div>
 
                     {/* Current Bid */}
                     <div className="rounded-lg bg-surface-low border border-outline-subtle p-5 flex flex-wrap items-center justify-between gap-4">
                       <div>
                         <div className="text-xs font-semibold uppercase tracking-wider text-text-dim">
-                          {lot.bidCount === 0 ? "Opening Price" : "Current Highest Bid"}
+                          {optimisticAmount !== null
+                            ? "Sending Bid..."
+                            : lot.bidCount === 0
+                            ? "Opening Price"
+                            : "Current Highest Bid"}
                         </div>
-                        <div className="font-mono text-4xl font-bold text-tertiary tabular-nums">
-                          {lot.bidCount === 0 ? formatCr(player.basePrice) : formatCr(lot.currentBid)}
+                        <div
+                          className={`font-mono text-4xl font-bold tabular-nums transition-opacity ${
+                            optimisticAmount !== null ? "text-tertiary/70" : "text-tertiary"
+                          }`}
+                        >
+                          {formatCr(displayBid)}
                         </div>
                       </div>
                       <div className="text-right">
@@ -290,7 +363,9 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
                           disabled={!canBid || bidding}
                           className="btn-primary flex-1 min-w-[200px] text-lg py-4 font-display tracking-wide"
                         >
-                          {isHighestBidder
+                          {bidding
+                            ? "Submitting Bid..."
+                            : isHighestBidder
                             ? "You Lead This Bid"
                             : nextBid > maxSafe
                             ? `Over Safe Budget (${formatCr(maxSafe)} max)`
@@ -356,21 +431,7 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
               {/* Bid History */}
               <div className="card p-5 space-y-3">
                 <h2 className="font-display text-2xl font-bold">Bid Feed</h2>
-                {snapshot.recentBids.length === 0 ? (
-                  <p className="text-sm text-text-dim">No bids on this player yet.</p>
-                ) : (
-                  <div className="space-y-1.5 max-h-52 overflow-y-auto">
-                    {snapshot.recentBids.map((b) => (
-                      <div
-                        key={b._id}
-                        className="flex items-center justify-between rounded-md bg-surface-low px-3 py-2 text-sm"
-                      >
-                        <span className="font-semibold">{b.teamName}</span>
-                        <span className="font-mono font-bold text-tertiary">{formatCr(b.amount)}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                <BidHistoryList bids={snapshot.recentBids} />
               </div>
             </div>
 
@@ -378,28 +439,7 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
             <div className="lg:col-span-4 space-y-5">
               <div className="card p-5 space-y-3">
                 <h2 className="font-display text-2xl font-bold">All Teams</h2>
-                <div className="space-y-2">
-                  {snapshot.members.map((m) => (
-                    <div
-                      key={m.userId}
-                      className="flex items-center justify-between rounded-md bg-surface-low px-3 py-2.5 text-sm border border-outline-subtle"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: m.teamColor }} />
-                        <div>
-                          <div className="font-semibold leading-tight">{m.teamName}</div>
-                          <div className="text-[11px] text-text-dim">
-                            {m.squadCount}/{snapshot.league.settings.maxSquad} players
-                            {m.isSpectator ? " · Full" : ""}
-                          </div>
-                        </div>
-                      </div>
-                      <span className="font-mono font-semibold text-secondary tabular-nums">
-                        {formatCr(m.budgetRemaining)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                <MemberList members={snapshot.members} maxSquad={snapshot.league.settings.maxSquad} />
               </div>
 
               <div className="card p-5 space-y-3">
@@ -435,6 +475,8 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
           </div>
         )}
       </main>
+
+      <DebugOverlay />
 
       {/* End Auction Confirmation Modal */}
       {confirmEndOpen && (

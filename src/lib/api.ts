@@ -20,13 +20,13 @@ export async function apiFetch<T = Record<string, unknown>>(
 export function roleImage(role?: string): string {
   switch (role) {
     case "Bowler":
-      return "/images/player-bowler.png";
+      return "/images/player-bowler.webp";
     case "All-rounder":
-      return "/images/player-allrounder.png";
+      return "/images/player-allrounder.webp";
     case "Wicketkeeper":
-      return "/images/player-keeper.png";
+      return "/images/player-keeper.webp";
     default:
-      return "/images/player-batter.png";
+      return "/images/player-batter.webp";
   }
 }
 

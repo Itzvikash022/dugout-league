@@ -67,3 +67,15 @@ export async function getLeagueStandings(
     lastIngestedAt: meta.lastIngestedAt ? meta.lastIngestedAt.toISOString() : null,
   };
 }
+
+/** Pre-warm standings cache right after ingestion or a rule change. */
+export async function precomputeLeagueStandings(leagueId: string): Promise<void> {
+  await getLeagueStandings(leagueId).catch(() => {});
+}
+
+export async function precomputeActiveLeaguesStandings(): Promise<void> {
+  const leagues = await cols()
+    .leagues.find({ status: { $in: ["SEASON", "AUCTION_CLOSED"] } }, { projection: { _id: 1 } })
+    .toArray();
+  await Promise.all(leagues.map((l) => precomputeLeagueStandings(l._id)));
+}

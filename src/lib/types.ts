@@ -208,6 +208,7 @@ export interface LeagueDoc {
   endVoteOpen?: boolean;
   endVoteOpenedBy?: string | null;
   endVoteSubjectId?: string | null;
+  recoveryWarning?: string | null;
   version: number;
   createdAt: Date;
   updatedAt: Date;
@@ -539,4 +540,46 @@ export interface AuctionSnapshot {
     round: 1 | 2;
     updatedAt: string;
   }>;
+  recoveryWarning?: string | null;
+}
+
+export interface AuctionBidDelta {
+  type: "bid";
+  leagueId: string;
+  lotId: string;
+  amount: number;
+  bidderId: string;
+  bidderTeamName: string;
+  bidCount: number;
+  endsAt: string;
+  version: number;
+  lotVersion: number;
+  clientBidId: string;
+  serverNow: string;
+}
+
+export interface AuctionSoldDelta {
+  type: "sold" | "unsold";
+  leagueId: string;
+  lotId: string;
+  status: "SOLD" | "UNSOLD" | "SKIPPED";
+  playerId: string;
+  playerName: string;
+  franchise: string;
+  round: 1 | 2;
+  winnerId: string | null;
+  winnerTeam?: string;
+  finalPrice: number | null;
+  budgetUpdates: Array<{
+    userId: string;
+    budgetRemaining: number;
+    squadCount: number;
+    isSpectator: boolean;
+  }>;
+  completedInRound: number;
+  remainingInRound: number;
+  version: number;
+  lastSoldLotId: string | null;
+  lastSoldAt: string | null;
+  serverNow: string;
 }

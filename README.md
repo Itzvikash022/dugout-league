@@ -70,7 +70,37 @@ Deploy as a **long-running Node.js service** (Render, Railway, Fly.io, or small 
 - **Bad match stats:** Open `/leagues/[id]/admin` (or `POST /api/leagues/:id/overrides`) to apply an audit-logged stat override. Overrides automatically persist across future re-ingestions.
 - **Unmapped players:** Open `/leagues/[id]/pool`, locate players with status `unmatched` / `needs_review`, select the matching Cricsheet ID, and click **Assign**.
 
+## Local Network Mode (Same Wi-Fi Auction)
+
+When friends are in the same room, one person can host the auction on a laptop over local Wi-Fi with sub-10ms round-trips and zero dependency on the internet or cloud DB:
+
+1. **Start local MongoDB replica set (transactions require a replica set):**
+   ```bash
+   npm run lan:db
+   ```
+   *(Requires Docker Desktop on Windows/macOS/Linux. Alternatively run local `mongod --replSet rs0` and execute `rs.initiate()` in `mongosh`.)*
+2. **Build and start in LAN Mode:**
+   ```bash
+   npm run build
+   LAN_MODE=1 MONGODB_URI=mongodb://127.0.0.1:27017/ipl_auction_league?replicaSet=rs0 npm start
+   ```
+   *(On PowerShell: `$env:LAN_MODE="1"; $env:MONGODB_URI="mongodb://127.0.0.1:27017/ipl_auction_league?replicaSet=rs0"; npm start`)*
+   - Override auto-detected IP with `LAN_HOST=192.168.1.x` if needed.
+   - The terminal displays the join URL and a scannable QR code.
+3. **Firewall & Wi-Fi tips (Windows):**
+   - Allow inbound TCP port `3000` in Windows Defender Firewall on your Private network.
+   - Keep the host laptop plugged in and disable sleep during the auction.
+   - Verify connectivity from phones at `http://<LAN_IP>:3000/lan-check` (if blocked, disable AP/client isolation on the router or use a mobile hotspot).
+   - Optional HTTPS for SW/PWA/Push on phones: install `mkcert`, generate certs via `npm run lan:https`, install the root CA on phones, and set `LAN_HTTPS_CERT` / `LAN_HTTPS_KEY`.
+4. **Move the league to Atlas after the auction:**
+   ```bash
+   npm run league:export -- <LEAGUE_CODE> auction-export.json
+   MONGODB_URI="<ATLAS_URI>" npm run league:import -- auction-export.json --dry-run
+   MONGODB_URI="<ATLAS_URI>" npm run league:import -- auction-export.json
+   ```
+
 ## Documentation
 
+- `docs/perf.md` — Performance baseline, after-optimization benchmarks, and hosting notes
 - `docs/ui-audit.md` — Full screen-by-screen audit against Stitch mockups and PRD
 - `docs/decisions.md` — Architecture and behaviour decisions

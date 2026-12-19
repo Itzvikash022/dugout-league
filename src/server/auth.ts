@@ -5,7 +5,19 @@ import { parse as parseCookie } from "cookie";
 import type { Request, Response, NextFunction } from "express";
 import { cols } from "../lib/db";
 import { logger } from "../lib/logger";
+import { LruCache } from "../lib/lru";
 import type { UserDoc, MembershipDoc } from "../lib/types";
+
+const SESSION_USER_CACHE_TTL_MS = 60 * 1000; // 60 seconds
+const sessionUserCache = new LruCache<string, UserDoc>(500, SESSION_USER_CACHE_TTL_MS);
+
+export function invalidateUserCache(userId: string): void {
+  sessionUserCache.deleteWhere((_tokenHash, user) => user._id === userId);
+}
+
+export function clearSessionUserCache(): void {
+  sessionUserCache.clear();
+}
 
 export const SESSION_COOKIE_NAME = "ipl_session";
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
@@ -129,17 +141,25 @@ export async function createSession(userId: string): Promise<{ token: string; ex
 export async function getUserFromToken(rawToken?: string | null): Promise<UserDoc | null> {
   if (!rawToken) return null;
   const tokenHash = hashToken(rawToken);
-  const session = await cols().sessions.findOne({
-    tokenHash,
-    expiresAt: { $gt: new Date() },
-  });
+  const cached = sessionUserCache.get(tokenHash);
+  if (cached) return cached;
+  const session = await cols().sessions.findOne(
+    {
+      tokenHash,
+      expiresAt: { $gt: new Date() },
+    },
+    { projection: { userId: 1 } }
+  );
   if (!session) return null;
-  return cols().users.findOne({ _id: session.userId });
+  const user = await cols().users.findOne({ _id: session.userId });
+  if (user) sessionUserCache.set(tokenHash, user);
+  return user;
 }
 
 export async function deleteSession(rawToken?: string | null): Promise<void> {
   if (!rawToken) return;
   const tokenHash = hashToken(rawToken);
+  sessionUserCache.delete(tokenHash);
   await cols().sessions.deleteOne({ tokenHash });
 }
 

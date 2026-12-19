@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Barlow_Condensed, Commissioner, Source_Code_Pro } from "next/font/google";
+import { WebVitalsReporter } from "@/components/WebVitalsReporter";
 import "./globals.css";
 
 const barlowCondensed = Barlow_Condensed({
@@ -39,6 +40,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       className={`dark ${barlowCondensed.variable} ${commissioner.variable} ${sourceCodePro.variable}`}
     >
       <body className="min-h-screen bg-bg text-text-main antialiased">
+        <WebVitalsReporter />
         {children}
       </body>
     </html>

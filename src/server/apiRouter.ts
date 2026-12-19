@@ -42,6 +42,7 @@ import {
   createUserWithPin,
   deleteSession,
   hashPin,
+  invalidateUserCache,
   isSuperAdmin,
   issueMagicLink,
   normalizeUsername,
@@ -54,14 +55,14 @@ import {
 } from "./auth";
 import { logAudit, notifyLeague } from "./audit";
 import { auctionService } from "./auctionService";
-import { getCurrentRules, getLeagueStandings } from "./standingsService";
+import { getPerfSnapshot } from "./perf";
+import { getCurrentRules, getLeagueStandings, precomputeActiveLeaguesStandings, precomputeLeagueStandings } from "./standingsService";
 import {
   castRuleVote,
   createRuleProposal,
   expireStaleProposals,
   withdrawRuleProposal,
 } from "./ruleProposalService";
-import { autoMapUnmappedPlayers, runIngestion } from "../ingest";
 import { prefillLeaguePlayersFromCricsheet } from "../lib/prefillPlayers";
 
 const TEAM_COLORS = ["#FF4D4D", "#38BDF8", "#FBBF24", "#22C55E", "#A78BFA", "#FB7185", "#2DD4BF", "#F97316"];
@@ -84,6 +85,81 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
     } catch {
       res.status(503).json({ ok: false, uptime: process.uptime(), time: new Date().toISOString() });
     }
+  });
+
+  // Admin performance metrics (p50/p95/p99 per route, event-loop lag, slow Mongo commands, bid latency)
+  router.get("/admin/perf", requireSession, async (req: AuthedRequest, res) => {
+    const allowed =
+      isSuperAdmin(req.user) ||
+      Boolean(await cols().memberships.findOne({ userId: req.user!._id, role: "admin" }, { projection: { _id: 1 } }));
+    if (!allowed) {
+      res.status(403).json({ ok: false, message: "Admin access required." });
+      return;
+    }
+    res.json({ ok: true, ...getPerfSnapshot() });
+  });
+
+  // --- LOCAL NETWORK MODE (LAN_MODE=1) ---
+  router.get("/lan/ping", (_req, res) => {
+    res.json({ ok: true, serverTime: Date.now() });
+  });
+
+  router.get("/lan/info", async (req, res) => {
+    const { getLanJoinInfo, getLanQrDataUrl } = await import("./lan");
+    const info = getLanJoinInfo(Number(process.env.PORT ?? 3000));
+    const code = typeof req.query.code === "string" ? req.query.code.trim().toUpperCase() : "";
+    const targetUrl = code ? `${info.url}/auth?lanCode=${encodeURIComponent(code)}` : info.url;
+    const qrDataUrl = info.enabled ? await getLanQrDataUrl(targetUrl).catch(() => null) : null;
+    res.json({ ok: true, ...info, joinUrl: targetUrl, qrDataUrl });
+  });
+
+  router.post("/lan/join", async (req, res) => {
+    const { isLanMode } = await import("./lan");
+    if (!isLanMode()) {
+      res.status(403).json({ ok: false, message: "LAN quick-join is only enabled in LAN_MODE=1." });
+      return;
+    }
+    const code = String(req.body?.code ?? "").trim().toUpperCase();
+    const displayName = sanitizeText(String(req.body?.displayName ?? "")).slice(0, 32);
+    const teamName = sanitizeText(String(req.body?.teamName ?? displayName)).slice(0, 32);
+    if (!code || displayName.length < 2) {
+      res.status(400).json({ ok: false, message: "League code and display name (min 2 chars) required." });
+      return;
+    }
+
+    const c = cols();
+    const league = await c.leagues.findOne({ code });
+    if (!league) {
+      res.status(404).json({ ok: false, message: "League code not found." });
+      return;
+    }
+
+    const slug = normalizeUsername(displayName).replace(/[^a-z0-9]/g, "") || nanoid(6).toLowerCase();
+    const email = `lan-${slug}-${league.code.toLowerCase()}@dugout.local`;
+    const user = await createOrGetUserByEmail(email, displayName);
+    const existingMember = await c.memberships.findOne({ leagueId: league._id, userId: user._id });
+    if (!existingMember) {
+      const count = await c.memberships.countDocuments({ leagueId: league._id });
+      const now = new Date();
+      await c.memberships.insertOne({
+        _id: nanoid(12),
+        leagueId: league._id,
+        userId: user._id,
+        role: count >= league.settings.maxManagers ? "spectator" : "manager",
+        teamName: teamName || `${displayName}'s XI`,
+        teamColor: TEAM_COLORS[count % TEAM_COLORS.length],
+        budgetRemaining: league.settings.budget,
+        squadCount: 0,
+        ready: true,
+        main11PlayerIds: [],
+        main11LockedAt: null,
+        joinedAt: now,
+      });
+    }
+
+    const { token, expiresAt } = await createSession(user._id);
+    setSessionCookie(res, token, expiresAt);
+    res.json({ ok: true, leagueId: league._id, user: { _id: user._id, name: user.name } });
   });
 
   // --- SUPER ADMIN ---
@@ -406,6 +482,7 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
         },
       }
     );
+    invalidateUserCache(req.user!._id);
     res.json({ ok: true, message: "Profile updated." });
   });
 
@@ -747,6 +824,7 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
 
       if (!dryRun && valid.length > 0) {
         await cols().players.insertMany(valid);
+        const { autoMapUnmappedPlayers } = await import("../ingest");
         await autoMapUnmappedPlayers();
         await logAudit({
           leagueId: req.params.id,
@@ -1163,6 +1241,7 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
       { $set: { rulesVersion: nextVersion, updatedAt: new Date() }, $inc: { version: 1 } }
     );
     clearStandingsCache(req.params.id);
+    precomputeLeagueStandings(req.params.id).catch(() => {});
     await logAudit({ leagueId: req.params.id, actorId: req.user!._id, action: "rules.updated", details: { version: nextVersion, note: parsed.data.note } });
     await notifyLeague(req.params.id, {
       category: "rules",
@@ -1238,6 +1317,13 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
   // --- SEASON / STANDINGS / MATCHES / REGRET / H2H / CHARTS / RECAP ---
   router.get("/leagues/:id/standings", requireMember(), async (req: AuthedRequest, res) => {
     const data = await getLeagueStandings(req.params.id);
+    const etag = `W/"st-${req.params.id}-r${data.rulesVersion}-s${data.statsVersion}"`;
+    res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=60");
+    res.setHeader("ETag", etag);
+    if (req.headers["if-none-match"] === etag) {
+      res.status(304).end();
+      return;
+    }
     res.json({ ok: true, ...data });
   });
 
@@ -1286,6 +1372,13 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
         .slice(0, 3);
       return { ...m, topScorers };
     });
+    res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=60");
+    const etag = `W/"mt-${req.params.id}-s${data.statsVersion}-${matches.length}"`;
+    res.setHeader("ETag", etag);
+    if (req.headers["if-none-match"] === etag) {
+      res.status(304).end();
+      return;
+    }
     res.json({ ok: true, matches: enriched, lastIngestedAt: data.lastIngestedAt });
   });
 
@@ -1437,14 +1530,16 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
       res.status(429).json({ ok: false, message: "Sync ran less than 2 minutes ago. Wait a bit before retrying." });
       return;
     }
-    // Kick off async so request responds quickly
-    const runPromise = runIngestion({
+    // Kick off in a worker thread so the main event loop & auction timers never block
+    const { runIngestionInWorker } = await import("../ingest/workerRunner");
+    const run = await runIngestionInWorker({
       trigger: "admin",
       triggeredBy: req.user!._id,
       force: Boolean(req.body?.force),
       onComplete: () => {
+        precomputeActiveLeaguesStandings().catch(() => {});
         cols()
-          .leagues.find({ status: { $in: ["SEASON", "AUCTION_CLOSED"] } })
+          .leagues.find({ status: { $in: ["SEASON", "AUCTION_CLOSED"] } }, { projection: { _id: 1 } })
           .toArray()
           .then((ls) => {
             ls.forEach((l) => emitToLeague(l._id, "leaderboard:updated", { source: "ingest" }));
@@ -1452,7 +1547,6 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
           .catch(() => {});
       },
     });
-    const run = await runPromise;
     res.json({ ok: true, run });
   });
 
@@ -1478,7 +1572,9 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
       res.status(401).json({ ok: false, message: "Unauthorized cron trigger." });
       return;
     }
-    const run = await runIngestion({ trigger: "cron" });
+    const { runIngestionInWorker } = await import("../ingest/workerRunner");
+    const run = await runIngestionInWorker({ trigger: "cron" });
+    precomputeActiveLeaguesStandings().catch(() => {});
     res.json({ ok: true, run });
   });
 
