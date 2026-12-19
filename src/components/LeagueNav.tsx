@@ -1,8 +1,10 @@
 "use client";
 
+import { useEffect } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Trophy, Gavel, Users, CalendarDays, Scale, Shield, Bell, LayoutGrid } from "lucide-react";
+import { apiFetch } from "@/lib/api";
 
 interface LeagueNavProps {
   leagueId: string;
@@ -12,7 +14,24 @@ interface LeagueNavProps {
 
 export function LeagueNav({ leagueId, leagueName, leagueStatus }: LeagueNavProps) {
   const pathname = usePathname();
+  const router = useRouter();
   const base = `/leagues/${leagueId}`;
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<{ ok: boolean; user: { _id: string } | null }>("/api/auth/me")
+      .then((res) => {
+        if (active && !res.user) {
+          router.replace("/");
+        }
+      })
+      .catch(() => {
+        if (active) router.replace("/");
+      });
+    return () => {
+      active = false;
+    };
+  }, [router]);
 
   const links = [
     { href: base, label: "Board", icon: Trophy },

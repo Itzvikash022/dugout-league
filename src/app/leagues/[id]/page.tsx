@@ -2,6 +2,7 @@
 
 import { useEffect, useState, use } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Trophy, ArrowUp, ArrowDown, Minus, Gavel, Users, RefreshCw } from "lucide-react";
 import { LeagueNav } from "@/components/LeagueNav";
 import { ShareCardButton } from "@/components/ShareCardButton";
@@ -25,6 +26,7 @@ interface StandingRow {
 
 export default function LeagueBoardPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
+  const router = useRouter();
   const [league, setLeague] = useState<{ name: string; status: string; code: string; rulesVersion: number } | null>(null);
   const [standings, setStandings] = useState<StandingRow[]>([]);
   const [meta, setMeta] = useState<{ matchCount: number; lastIngestedAt: string | null; rulesVersion: number }>({
@@ -38,11 +40,15 @@ export default function LeagueBoardPage({ params }: { params: Promise<{ id: stri
     setLoading(true);
     try {
       const [lg, st] = await Promise.all([
-        apiFetch<{ ok: boolean; league: typeof league }>(`/api/leagues/${id}`),
-        apiFetch<{ ok: boolean; standings: StandingRow[]; matchCount: number; lastIngestedAt: string | null; rulesVersion: number }>(
+        apiFetch<{ ok: boolean; code?: string; league: typeof league }>(`/api/leagues/${id}`),
+        apiFetch<{ ok: boolean; code?: string; standings: StandingRow[]; matchCount: number; lastIngestedAt: string | null; rulesVersion: number }>(
           `/api/leagues/${id}/standings`
         ),
       ]);
+      if (lg.code === "UNAUTHENTICATED" || lg.code === "FORBIDDEN" || st.code === "UNAUTHENTICATED" || st.code === "FORBIDDEN") {
+        router.replace("/");
+        return;
+      }
       if (lg.ok) setLeague(lg.league);
       if (st.ok) {
         setStandings(st.standings ?? []);
