@@ -205,11 +205,16 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
                   className="group relative overflow-hidden rounded-xl border border-outline-subtle bg-surface-lowest transition hover:border-outline-strong flex flex-col"
                   style={{ borderTop: `3px solid ${fm.accent}` }}
                 >
-                  <div className="relative aspect-[4/3] w-full bg-surface-low overflow-hidden">
+                  <div
+                    className="relative aspect-[4/3] w-full overflow-hidden flex items-end justify-center pt-2"
+                    style={{
+                      background: `radial-gradient(circle at 50% 60%, ${fm.accentSoft} 0%, rgba(15,23,42,0.85) 85%)`,
+                    }}
+                  >
                     <PlayerPhoto
                       name={p.name}
                       role={p.role}
-                      className="h-full w-full object-cover object-top transition-transform duration-200 group-hover:scale-105"
+                      className="h-full w-full object-contain object-bottom transition-transform duration-200 group-hover:scale-105 drop-shadow-[0_6px_12px_rgba(0,0,0,0.45)]"
                     />
                     <div className="absolute top-2 left-2">
                       <FranchiseCrest code={p.franchise} size="sm" />

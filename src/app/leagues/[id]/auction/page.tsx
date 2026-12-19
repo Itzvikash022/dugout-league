@@ -297,11 +297,13 @@ export default function AuctionRoomPage({ params }: { params: Promise<{ id: stri
                   <>
                     <div className="flex flex-col sm:flex-row gap-5 items-start sm:items-center justify-between">
                       <div className="flex items-center gap-4">
-                        <PlayerPhoto
-                          name={player.name}
-                          role={player.role}
-                          className="h-24 w-24 md:h-28 md:w-28 rounded-lg object-cover object-top border border-outline-subtle"
-                        />
+                        <div className="h-24 w-24 md:h-28 md:w-28 rounded-xl border border-outline-subtle bg-gradient-to-b from-surface-mid to-surface-low overflow-hidden flex items-end justify-center shrink-0">
+                          <PlayerPhoto
+                            name={player.name}
+                            role={player.role}
+                            className="h-full w-full object-contain object-bottom"
+                          />
+                        </div>
                         <div>
                           <div className="flex flex-wrap items-center gap-2 mb-1.5">
                             <span className={`badge border ${franchiseBadgeColor(player.franchise)}`}>
