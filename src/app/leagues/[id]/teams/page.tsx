@@ -59,7 +59,7 @@ export default function TeamsGridPage({ params }: { params: Promise<{ id: string
                 <Link
                   key={c.code}
                   href={`/leagues/${id}/pool?franchise=${c.code}`}
-                  className="group rounded-xl border border-outline-subtle bg-surface-lowest p-5 transition hover:border-outline-strong space-y-4"
+                  className="group overflow-hidden rounded-xl border border-outline-subtle bg-surface-lowest p-5 transition hover:border-outline-strong space-y-4 min-w-0"
                   style={{ borderTop: `3px solid ${c.accent}` }}
                 >
                   <div className="flex items-center gap-3.5">
