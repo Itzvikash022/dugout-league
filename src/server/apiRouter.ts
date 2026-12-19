@@ -486,7 +486,44 @@ export function createApiRouter(emitToLeague: (leagueId: string, event: string, 
     res.json({ ok: true, message: "Profile updated." });
   });
 
-  // --- LEAGUES ---
+  // --- LEAGUES (Single Global Group Mode) ---
+  router.get("/leagues/global", requireSession, async (req: AuthedRequest, res) => {
+    const c = cols();
+    const league = await c.leagues.findOne({}, { sort: { createdAt: 1 } });
+    if (!league) {
+      res.json({ ok: true, league: null });
+      return;
+    }
+    let membership = await c.memberships.findOne({ leagueId: league._id, userId: req.user!._id });
+    if (!membership) {
+      const count = await c.memberships.countDocuments({ leagueId: league._id });
+      const now = new Date();
+      membership = {
+        _id: nanoid(12),
+        leagueId: league._id,
+        userId: req.user!._id,
+        role: count >= league.settings.maxManagers ? "spectator" : "manager",
+        teamName: `${req.user!.name}'s XI`,
+        teamColor: TEAM_COLORS[count % TEAM_COLORS.length],
+        budgetRemaining: league.settings.budget,
+        squadCount: 0,
+        ready: false,
+        main11PlayerIds: [],
+        main11LockedAt: null,
+        joinedAt: now,
+      };
+      await c.memberships.insertOne(membership);
+    }
+    res.json({
+      ok: true,
+      league: {
+        ...league,
+        myRole: membership.role,
+        myTeamName: membership.teamName,
+      },
+    });
+  });
+
   router.get("/leagues", requireSession, async (req: AuthedRequest, res) => {
     const c = cols();
     const memberships = await c.memberships.find({ userId: req.user!._id }).toArray();

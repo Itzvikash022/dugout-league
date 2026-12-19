@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useState, use } from "react";
-import { Upload, Search, CheckCircle2, AlertCircle, Trash2, Sparkles, Loader2 } from "lucide-react";
+import { useEffect, useMemo, useState, use } from "react";
+import { Upload, Search, CheckCircle2, AlertCircle, Trash2, Sparkles, Loader2, ChevronDown, ChevronRight } from "lucide-react";
 import { LeagueNav } from "@/components/LeagueNav";
 import { apiFetch, franchiseBadgeColor, formatCr } from "@/lib/api";
 import type { PlayerDoc } from "@/lib/types";
+
+const TEAM_ORDER = ["MI", "RCB", "CSK", "KKR", "SRH", "RR", "DC", "PBKS", "GT", "LSG"];
 
 export default function PlayerPoolPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
@@ -18,6 +20,7 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
   const [isAdmin, setIsAdmin] = useState(false);
   const [candidates, setCandidates] = useState<Array<{ _id: string; name: string; team: string }>>([]);
   const [mapInput, setMapInput] = useState<Record<string, string>>({});
+  const [collapsedTeams, setCollapsedTeams] = useState<Record<string, boolean>>({});
 
   async function load() {
     const [lg, pl] = await Promise.all([
@@ -38,6 +41,32 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
   useEffect(() => {
     load();
   }, [id, franchise, role]);
+
+  const groupedByTeam = useMemo(() => {
+    const map = new Map<string, PlayerDoc[]>();
+    for (const p of players) {
+      const key = p.franchise || "OTHER";
+      const arr = map.get(key) ?? [];
+      arr.push(p);
+      map.set(key, arr);
+    }
+    const keys = Array.from(map.keys()).sort((a, b) => {
+      const ia = TEAM_ORDER.indexOf(a);
+      const ib = TEAM_ORDER.indexOf(b);
+      if (ia === -1 && ib === -1) return a.localeCompare(b);
+      if (ia === -1) return 1;
+      if (ib === -1) return -1;
+      return ia - ib;
+    });
+    return keys.map((team) => ({
+      team,
+      players: (map.get(team) ?? []).sort((a, b) => b.basePrice - a.basePrice || a.name.localeCompare(b.name)),
+    }));
+  }, [players]);
+
+  function toggleTeam(team: string) {
+    setCollapsedTeams((prev) => ({ ...prev, [team]: !prev[team] }));
+  }
 
   async function handleImport(dryRun: boolean) {
     setImportMsg(null);
@@ -110,7 +139,7 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
           <div>
             <h1 className="font-display text-4xl font-bold">Player Pool</h1>
             <p className="text-sm text-text-muted">
-              {players.length} active players · {unmappedCount} need Cricsheet ID mapping
+              {players.length} active players across {groupedByTeam.length} team(s) · {unmappedCount} need Cricsheet ID mapping
             </p>
           </div>
           {isAdmin && (
@@ -171,7 +200,7 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
             />
           </div>
           <select className="input-field w-auto" value={franchise} onChange={(e) => setFranchise(e.target.value)}>
-            {["ALL", "MI", "RCB", "CSK", "KKR", "SRH", "RR", "DC", "PBKS", "GT", "LSG"].map((f) => (
+            {["ALL", ...TEAM_ORDER].map((f) => (
               <option key={f} value={f}>{f}</option>
             ))}
           </select>
@@ -183,73 +212,106 @@ export default function PlayerPoolPage({ params }: { params: Promise<{ id: strin
           <button onClick={load} className="btn-secondary text-sm">Apply</button>
         </div>
 
-        {/* Player Table */}
-        <div className="card overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-surface-low text-xs uppercase text-text-dim">
-              <tr>
-                <th className="px-4 py-3">Player</th>
-                <th className="px-4 py-3">Franchise</th>
-                <th className="px-4 py-3">Role</th>
-                <th className="px-4 py-3 text-right">Base Price</th>
-                <th className="px-4 py-3">Cricsheet Map</th>
-                {isAdmin && <th className="px-4 py-3 text-right">Action</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-outline-subtle">
-              {players.map((p) => (
-                <tr key={p._id} className="hover:bg-surface-low/50">
-                  <td className="px-4 py-3 font-semibold">{p.name}</td>
-                  <td className="px-4 py-3">
-                    <span className={`badge border ${franchiseBadgeColor(p.franchise)}`}>{p.franchise}</span>
-                  </td>
-                  <td className="px-4 py-3 text-text-muted">{p.role}</td>
-                  <td className="px-4 py-3 text-right font-mono tabular-nums">{formatCr(p.basePrice)}</td>
-                  <td className="px-4 py-3">
-                    {p.mappingStatus === "mapped" ? (
-                      <span className="inline-flex items-center gap-1 text-xs text-success">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> {p.cricsheetId}
+        {/* Team-Grouped Player Tables */}
+        {groupedByTeam.length === 0 ? (
+          <div className="card p-8 text-center text-text-muted">No players match your filters.</div>
+        ) : (
+          <div className="space-y-4">
+            {groupedByTeam.map(({ team, players: teamPlayers }) => {
+              const collapsed = Boolean(collapsedTeams[team]);
+              const mappedCount = teamPlayers.filter((p) => p.mappingStatus === "mapped").length;
+              return (
+                <section key={team} className="card overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => toggleTeam(team)}
+                    className="flex w-full items-center justify-between bg-surface-low px-4 py-3 text-left hover:bg-surface-mid/70 transition"
+                  >
+                    <div className="flex items-center gap-3">
+                      {collapsed ? (
+                        <ChevronRight className="h-4 w-4 text-text-dim" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 text-text-dim" />
+                      )}
+                      <span className={`badge border text-sm font-bold px-3 py-1 ${franchiseBadgeColor(team)}`}>
+                        {team}
                       </span>
-                    ) : isAdmin ? (
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          list={`cand-${p._id}`}
-                          className="input-field py-1 px-2 min-h-[32px] text-xs w-40"
-                          placeholder="Cricsheet ID"
-                          value={mapInput[p._id] ?? ""}
-                          onChange={(e) => setMapInput({ ...mapInput, [p._id]: e.target.value })}
-                        />
-                        <datalist id={`cand-${p._id}`}>
-                          {candidates.map((c) => (
-                            <option key={c._id} value={c._id}>{c.name} ({c.team})</option>
+                      <span className="font-display text-2xl font-bold">{teamPlayers.length} players</span>
+                    </div>
+                    <span className="font-mono text-xs text-text-dim">
+                      {mappedCount}/{teamPlayers.length} mapped
+                    </span>
+                  </button>
+
+                  {!collapsed && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead className="bg-surface-dim/50 text-xs uppercase text-text-dim">
+                          <tr>
+                            <th className="px-4 py-2.5">Player</th>
+                            <th className="px-4 py-2.5">Role</th>
+                            <th className="px-4 py-2.5 text-right">Base Price</th>
+                            <th className="px-4 py-2.5">Cricsheet Map</th>
+                            {isAdmin && <th className="px-4 py-2.5 text-right">Action</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-outline-subtle">
+                          {teamPlayers.map((p) => (
+                            <tr key={p._id} className="hover:bg-surface-low/50">
+                              <td className="px-4 py-2.5 font-semibold">{p.name}</td>
+                              <td className="px-4 py-2.5 text-text-muted">{p.role}</td>
+                              <td className="px-4 py-2.5 text-right font-mono tabular-nums">{formatCr(p.basePrice)}</td>
+                              <td className="px-4 py-2.5">
+                                {p.mappingStatus === "mapped" ? (
+                                  <span className="inline-flex items-center gap-1 text-xs text-success">
+                                    <CheckCircle2 className="h-3.5 w-3.5" /> {p.cricsheetId}
+                                  </span>
+                                ) : isAdmin ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      list={`cand-${p._id}`}
+                                      className="input-field py-1 px-2 min-h-[32px] text-xs w-40"
+                                      placeholder="Cricsheet ID"
+                                      value={mapInput[p._id] ?? ""}
+                                      onChange={(e) => setMapInput({ ...mapInput, [p._id]: e.target.value })}
+                                    />
+                                    <datalist id={`cand-${p._id}`}>
+                                      {candidates.map((c) => (
+                                        <option key={c._id} value={c._id}>{c.name} ({c.team})</option>
+                                      ))}
+                                    </datalist>
+                                    <button onClick={() => assignMapping(p._id)} className="btn-sky py-1 px-2.5 min-h-[32px] text-xs">
+                                      Assign
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-xs text-tertiary">
+                                    <AlertCircle className="h-3.5 w-3.5" /> {p.mappingStatus}
+                                  </span>
+                                )}
+                              </td>
+                              {isAdmin && (
+                                <td className="px-4 py-2.5 text-right">
+                                  <button
+                                    onClick={() => removePlayer(p._id)}
+                                    className="text-text-dim hover:text-primary"
+                                    title="Remove player"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </td>
+                              )}
+                            </tr>
                           ))}
-                        </datalist>
-                        <button onClick={() => assignMapping(p._id)} className="btn-sky py-1 px-2.5 min-h-[32px] text-xs">
-                          Assign
-                        </button>
-                      </div>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-xs text-tertiary">
-                        <AlertCircle className="h-3.5 w-3.5" /> {p.mappingStatus}
-                      </span>
-                    )}
-                  </td>
-                  {isAdmin && (
-                    <td className="px-4 py-3 text-right">
-                      <button
-                        onClick={() => removePlayer(p._id)}
-                        className="text-text-dim hover:text-primary"
-                        title="Remove player"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </td>
+                        </tbody>
+                      </table>
+                    </div>
                   )}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+                </section>
+              );
+            })}
+          </div>
+        )}
       </main>
     </div>
   );
